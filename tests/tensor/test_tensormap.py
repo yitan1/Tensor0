@@ -1080,3 +1080,12 @@ def test_trivial_storage_dimension_uses_platform_usize_overflow_contract():
     rank_zero_tensor = TensorMap(rank_zero, SliceableFakeStorage(1))
     assert storage_dim(rank_zero) == 1
     assert rank_zero_tensor.dim == 1
+
+
+def test_empty_adjoint_preserves_complex64():
+    with jax.enable_x64():
+        domain = space(U1Irrep, {0: 1})
+        codomain = space(U1Irrep, {1: 1})
+        tensor = TensorMap(hom((codomain,), (domain,)),
+                           jnp.zeros(0, dtype=jnp.complex64))
+        assert tensor.adjoint().dtype == jnp.dtype(jnp.complex64)

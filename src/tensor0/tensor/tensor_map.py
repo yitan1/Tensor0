@@ -510,7 +510,7 @@ class TensorMap:
             _pack_blocks(
                 result_space,
                 block_arrays,
-                dtype=None,
+                dtype=self.dtype,
             ),
         )
 
