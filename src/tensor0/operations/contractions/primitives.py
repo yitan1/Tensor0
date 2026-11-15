@@ -441,12 +441,8 @@ def _trivial_tensorcontract_validated(
     left_value = _trivial_dense_array(left)
     right_value = _trivial_dense_array(right)
     if conjugate[0]:
-        if left_value.size == 0:
-            left_value = jnp.zeros(left_value.shape)
         left_value = jnp.conj(left_value)
     if conjugate[1]:
-        if right_value.size == 0:
-            right_value = jnp.zeros(right_value.shape)
         right_value = jnp.conj(right_value)
 
     value = jnp.tensordot(left_value, right_value, axes=axes)
@@ -619,8 +615,6 @@ def _trivial_tensortrace_validated(
 ) -> TensorMap:
     value = _trivial_dense_array(tensor)
     if conjugate:
-        if value.size == 0:
-            value = jnp.zeros(value.shape)
         value = jnp.transpose(
             jnp.conj(value),
             tensor.domainind + tensor.codomainind,

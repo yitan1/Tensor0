@@ -2004,7 +2004,9 @@ def test_trivial_tensorcontract_zero_contracted_dimension_matches_generic(
     [(False, False), (False, True), (True, False), (True, True)],
     ids=["neither", "right", "left", "both"],
 )
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.complex64, jnp.int8])
 def test_trivial_tensorcontract_zero_uncontracted_output_matches_generic_dtype(
+    dtype,
     conjugate,
     monkeypatch,
 ):
@@ -2022,10 +2024,10 @@ def test_trivial_tensorcontract_zero_uncontracted_output_matches_generic_dtype(
         (contracted_right, ComplexSpace(5, dual=True)),
         (ComplexSpace(6),),
     )
-    left = TensorMap(left_space, jnp.zeros((0,), dtype=jnp.float16))
+    left = TensorMap(left_space, jnp.zeros((0,), dtype=dtype))
     right = TensorMap(
         right_space,
-        jnp.arange(90, dtype=jnp.float16),
+        jnp.arange(90, dtype=dtype),
     )
     arguments = {
         "axes": ((1,), (0,)),
@@ -2045,9 +2047,7 @@ def test_trivial_tensorcontract_zero_uncontracted_output_matches_generic_dtype(
     assert result.dims == generic.dims == (6, 0, 5, 4)
     assert result.storage.data.shape == generic.storage.data.shape == (0,)
     assert result.storage.data.dtype == generic.storage.data.dtype
-    assert result.storage.data.dtype == (
-        jnp.float32 if conjugate[0] else jnp.float16
-    )
+    assert result.storage.data.dtype == dtype
     assert jnp.array_equal(result.storage.data, generic.storage.data)
 
 
@@ -2432,7 +2432,7 @@ def test_trivial_tensortrace_handles_every_zero_axis_position(zero_position):
     assert jnp.array_equal(to_dense(result), expected)
 
 
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.complex64])
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.complex64, jnp.int8])
 def test_trivial_zero_storage_conjugate_trace_matches_generic_dtype(
     dtype,
     monkeypatch,
@@ -2444,7 +2444,7 @@ def test_trivial_zero_storage_conjugate_trace_matches_generic_dtype(
         ComplexSpace(0),
     )
     target = hom(factors[:2], factors[2:])
-    tensor = from_dense(target, jnp.zeros((2, 0, 3, 0), dtype=dtype))
+    tensor = TensorMap(target, jnp.zeros((0,), dtype=dtype))
 
     direct = tensortrace(
         tensor,
@@ -2464,7 +2464,7 @@ def test_trivial_zero_storage_conjugate_trace_matches_generic_dtype(
         conjugate=True,
     )
 
-    assert direct.storage.data.dtype == generic.storage.data.dtype
+    assert direct.storage.data.dtype == generic.storage.data.dtype == dtype
     assert direct.storage.data.shape == generic.storage.data.shape == (6,)
     assert jnp.array_equal(direct.storage.data, generic.storage.data)
 
