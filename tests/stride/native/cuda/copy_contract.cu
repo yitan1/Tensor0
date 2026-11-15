@@ -7,7 +7,7 @@
 #include <limits>
 
 // Only the error/state/stream services used by the real execute handler are mocked.
-struct XLA_FFI_Error { std::string message; };
+struct XLA_FFI_Error { std::string message; XLA_FFI_Error_Code errc; };
 namespace native = tensor0::stride::cuda;
 namespace layout = tensor0::stride::layout;
 namespace descriptor = tensor0::stride::descriptor;
@@ -33,10 +33,11 @@ XLA_FFI_Api Api() {
   api.api_version = {XLA_FFI_Api_Version_STRUCT_SIZE, nullptr,
                      XLA_FFI_API_MAJOR, XLA_FFI_API_MINOR};
   api.XLA_FFI_Error_Create = [](XLA_FFI_Error_Create_Args* args) {
-    return new XLA_FFI_Error{args->message};
+    return new XLA_FFI_Error{args->message, args->errc};
   };
-  api.XLA_FFI_Error_GetMessage = [](XLA_FFI_Error_GetMessage_Args* args) {
+  api.XLA_FFI_Error_GetDetails = [](XLA_FFI_Error_GetDetails_Args* args) {
     args->message = args->error->message.c_str();
+    args->errc = args->error->errc;
   };
   api.XLA_FFI_Error_Destroy = [](XLA_FFI_Error_Destroy_Args* args) { delete args->error; };
   api.XLA_FFI_State_Get = [](XLA_FFI_State_Get_Args* args) -> XLA_FFI_Error* {
@@ -109,7 +110,9 @@ struct Harness {
     auto* error = Tensor0StrideCudaCopyF32V1(&frame);
     if (!error) return {};
     const auto message = error->message;
+    const auto code = error->errc;
     delete error;
+    Require(code == XLA_FFI_Error_Code_INVALID_ARGUMENT, "unexpected rejection code");
     return message;
   }
   void Reject(State* state, const std::string& message, bool bound = false) {
