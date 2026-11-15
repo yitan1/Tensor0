@@ -266,3 +266,131 @@ def test_update_both_input_vjp_and_coefficient_jvp(cuda_device, dtype):
                 reverse(*args)
         for actual, expected in zip(forward(*gpu_args), forward(*cpu_args)):
             np.testing.assert_array_equal(actual, expected)
+
+
+# Cover every dtype pair with per-batch weights; broadcast shapes need one pair.
+@pytest.mark.parametrize("storage,coefficient,shape",
+                         [(storage, coefficient, (3,)) for storage, coefficient in MATRIX]
+                         + [("float32", "float32", shape) for shape in ((), (1,))])
+def test_disjoint_weighted_records(cuda_device, storage, coefficient, shape):
+    records = (AffineRecord((0,), (1,), 0, (1,), 0),
+               AffineRecord((2,), (-1,), 1, (2,), 1),
+               AffineRecord((), (), 2, (), 0),
+               AffineRecord((2,), (0,), 3, (-2,), 6))
+    with jax.enable_x64():
+        source = np.arange(12).reshape(3, 4).astype(storage) + 1
+        source[:, :2] = np.nan  # zero weights must not read these terms
+        if storage.startswith("complex"):
+            source += 1j * source
+        weight = np.full(shape, -2, coefficient)
+        if shape == (3,):
+            weight[:] = [0, 1, -2]
+        if coefficient.startswith("complex"):
+            weight += 1j
+        values = (np.zeros(shape, coefficient), weight)
+        args = tuple(jax.device_put(v, cuda_device) for v in (source, *values))
+        def operation(s, zero, weight, disjoint):
+            return _jax.accumulation_p.bind(
+                s, zero, zero, weight, records=records, output_size=8,
+                dtype=s.dtype, coefficient_records=(0, 1, 3), outputs_disjoint=disjoint)
+        batched = jax.jit(lambda *a: operation(*a, True))(*args)
+        general = jax.jit(lambda *a: operation(*a, False))(*args)
+        expected = np.zeros((3, 8), storage)
+        expected[:, 0] = source[:, 2]
+        expected[:, 4] = expected[:, 6] = weight.reshape(-1) * source[:, 3]
+        np.testing.assert_array_equal(batched, expected)
+        np.testing.assert_array_equal(batched, general)
+
+
+def _check_disjoint(cuda_device, source, records, size, coefficients=(), indices=()):
+    """Check the promise independently, then compare both CUDA execution paths."""
+    expected = np.zeros((*source.shape[:-1], size), source.dtype)
+    occupied = set()
+    factors = dict(zip(indices, coefficients))
+    for r, record in enumerate(records):
+        owners = set()
+        for index in np.ndindex(record.logical_shape):
+            src = record.source_offset + sum(i * s for i, s in zip(index, record.source_strides))
+            dst = record.destination_offset + sum(i * s for i, s in zip(index, record.destination_strides))
+            assert 0 <= dst < size and 0 <= src < source.shape[-1]
+            owners.add(dst)
+            expected[..., dst] += source[..., src] * factors.get(r, 1)
+        # Fibers may repeat a destination within a record, never between records.
+        assert occupied.isdisjoint(owners)
+        occupied.update(owners)
+    args = tuple(jax.device_put(v, cuda_device) for v in (source, *coefficients))
+    for disjoint in (True, False):
+        result = jax.jit(lambda s, *c: _jax.accumulation_p.bind(
+            s, *c, records=records, output_size=size, dtype=s.dtype,
+            coefficient_records=indices, outputs_disjoint=disjoint))(*args)
+        np.testing.assert_array_equal(result, expected)
+        assert result.devices() == {cuda_device}
+
+
+def test_disjoint_multiple_blocks_and_tail(cuda_device):
+    # Unequal multi-block ranges, a batch boundary, reversed source, and holes.
+    records = (AffineRecord((513,), (-1,), 512, (2,), 1),
+               AffineRecord((257,), (0,), 513, (-2,), 514))
+    source = (np.arange(2 * 514) % 11).astype(np.float32).reshape(2, 514)
+    _check_disjoint(cuda_device, source, records, 1030,
+                    (np.array([2, -1], np.float32),), (0,))
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_disjoint_record_limit(cuda_device, count):
+    # The 65th nonempty record must survive the parameter-table fallback.
+    records = tuple(AffineRecord((), (), i, (), 2 * i + 1) for i in range(count))
+    _check_disjoint(cuda_device, np.arange(count, dtype=np.float32) + 1,
+                    records, 2 * count + 2)
+
+
+def test_disjoint_mixed_coefficient_dtype_fallback(cuda_device):
+    records = (AffineRecord((257,), (0,), 0, (1,), 1),
+               AffineRecord((3,), (-1,), 3, (1,), 260),
+               AffineRecord((), (), 4, (), 0))
+    _check_disjoint(cuda_device, np.arange(10, dtype=np.float32).reshape(2, 5),
+                    records, 265, (np.array([2, -1], np.int32), np.array(0.5, np.float32)),
+                    (0, 1))
+
+
+def test_disjoint_multiple_contributions_fallback(cuda_device):
+    # Repeated destinations are confined to the first record's own fibers.
+    records = (AffineRecord((3, 257), (257, 1), 0, (0, 1), 1),
+               AffineRecord((2,), (0,), 771, (1,), 260))
+    _check_disjoint(cuda_device, np.arange(772, dtype=np.float32) % 7,
+                    records, 264, (np.array(-2, np.float32),), (0,))
+
+
+@pytest.mark.parametrize("case", ["empty-batch", "all-empty", "no-records"])
+def test_disjoint_empty_work(cuda_device, case):
+    if case == "empty-batch":
+        source = np.empty((0, 2), np.float32)
+        records = (AffineRecord((), (), 0, (), 1), AffineRecord((), (), 1, (), 3))
+    else:
+        source = np.empty((2, 0), np.float32)
+        records = () if case == "no-records" else (
+            AffineRecord((0,), (1,), 0, (1,), 0),) * 2
+    _check_disjoint(cuda_device, source, records, 5)
+
+
+@pytest.mark.parametrize("case", ["at-limit", "fallback", "grid-stride"])
+def test_disjoint_grid_limit(cuda_device, case):
+    # Tiny repeated sources; each output is about 64 MiB (float32).
+    # An empty second record lets a capped first record exercise a second iteration.
+    if case == "grid-stride":
+        first, second = 65535 * 256 + 1, 0
+    else:
+        first = 32767 * 256 + (case == "fallback")
+        second = 32767 * 256 + 1
+    records = (AffineRecord((first,), (0,), 0, (1,), 0),
+               AffineRecord((second,), (0,), 1, (1,), first))
+    source = jax.device_put(np.array([3, -2], np.float32), cuda_device)
+    # Check sequentially to avoid retaining two large device outputs or a full oracle.
+    for disjoint in (True, False):
+        result = jax.jit(lambda s: _jax.accumulation_p.bind(
+            s, records=records, output_size=first + second, dtype=s.dtype,
+            coefficient_records=(), outputs_disjoint=disjoint))(source)
+        observed = np.asarray(result)
+        assert np.all(observed[:first] == 3)
+        assert np.all(observed[first:] == -2)
+        del observed, result

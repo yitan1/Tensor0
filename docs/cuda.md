@@ -92,9 +92,19 @@ Scheduling follows the CPU's safety principle without executing on CPU:
 - Layouts whose map-axis injectivity cannot be proven are rejected before
   launch, even with zero coefficients or an empty batch.
 
-Records launch in order on the XLA stream. Parallel fibers use an XLA-owned
-internal partial buffer, not a native per-call allocation; each owner combines
-its partials with the existing output exactly once. No atomics or per-element
+Records normally launch in order on the XLA stream. When the layout producer
+proves cross-record destinations disjoint, eligible records can share a launch
+without changing their arithmetic; other cases retain ordered execution. Output
+holes remain zero, and zero coefficients still skip source reads. This does not
+expand dtype, layout or AD support.
+
+The candidate Python package and rebuilt CUDA companion must be used together;
+neither is compatible with the other half of the published 0.3.0 pair. Release
+requires a coordinated core/companion version update; see
+[release acceptance](releasing.md).
+
+Parallel fibers use an XLA-owned internal partial buffer, not a native per-call
+allocation; each owner combines its partials with the existing output exactly once. No atomics or per-element
 index arrays are used. Parallel summation can change floating-point grouping;
 neither strategy promises CPU bitwise equality or reproducibility across
 architectures. Source, descriptors and coefficients must be disjoint from output;

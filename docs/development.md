@@ -131,8 +131,10 @@ subdomain splitter; multiple records are not individually split or load-balanced
 by work in this initial path. Output initialization, scaling, mixed arithmetic,
 and writeback still use the accumulation kernel. Source and coefficient JVP keep the proof;
 transpose drops it because repeated source reads can become gradient write
-conflicts. CUDA ignores this CPU scheduling metadata and retains generic sums.
-The worker granularity remains 32K; this is not a GPU performance optimization.
+conflicts. CUDA also uses this proof to batch eligible disjoint accumulation
+records into one launch; other cases retain ordered execution. See
+[CUDA accumulation](cuda.md#accumulation) for compatibility requirements.
+The CPU worker granularity remains 32K.
 
 ## macOS ARM64 core validation
 

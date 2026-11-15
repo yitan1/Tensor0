@@ -58,7 +58,8 @@ def _raw_operation(layout, indices, coefficient_count=2):
                                          jax.ShapeDtypeStruct((2, 0), dtype)))
     return jax.jit(lambda source, table, *coefficients: call(
         source, table, *coefficients, layout=layout,
-        coefficient_records=np.asarray(indices, dtype=np.int64))[0])
+        coefficient_records=np.asarray(indices, dtype=np.int64),
+        outputs_disjoint=np.int64(0))[0])
 
 
 def test_cpu_only_cuda_accumulation_stats_are_none():

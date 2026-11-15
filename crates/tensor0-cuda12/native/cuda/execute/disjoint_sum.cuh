@@ -1,0 +1,100 @@
+#pragma once
+
+#include "sum.cuh"
+
+namespace tensor0::stride::cuda::sum {
+
+// Value arguments keep device pointers typed without packing coefficients or
+// allocating a per-invocation device table. Stay below CUDA's 4 KiB ABI limit.
+constexpr std::size_t kDisjointRecords = 64;
+template <typename Raw> struct DisjointRecords {
+  struct Record {
+    const Raw* coefficient;
+    uint64_t count, cursor, owners, blocks;
+  } records[kDisjointRecords];
+  std::size_t count;
+};
+
+template <typename T, typename Real, typename Raw>
+__global__ void DisjointSum(const T* input, T* output, uint64_t source_size,
+    uint64_t output_size, uint64_t batches, const int64_t* descriptor,
+    DisjointRecords<Raw> records) {
+  // Every thread in a block uses the same record; select it only once.
+  __shared__ typename DisjointRecords<Raw>::Record selected_record;
+  __shared__ uint64_t selected_block;
+  if (threadIdx.x == 0) {
+    uint64_t block = blockIdx.x;
+    for (std::size_t i = 0; i < records.count; ++i) {
+      const auto record = records.records[i];
+      if (block < record.blocks) {
+        selected_record = record;
+        selected_block = block;
+        break;
+      }
+      block -= record.blocks;
+    }
+  }
+  __syncthreads();
+  // The launch grid is exactly the sum of the per-record block counts.
+  const auto record = selected_record;
+  const auto policy = SumFiber<T, Real, Raw>{input, output, record.coefficient,
+                                           record.count, source_size, output_size};
+  const auto* packed = descriptor + record.cursor;
+  const uint64_t total = batches * record.owners;
+  const uint64_t step = record.blocks * blockDim.x;
+  for (uint64_t index = selected_block * blockDim.x + threadIdx.x; index < total;) {
+    const uint64_t batch = index / record.owners;
+    const auto context = policy.Begin(batch);
+    if (policy.Active(context)) {
+      int64_t first = packed[2], second = packed[3];
+      owner_fiber::Address(packed, index % record.owners, false, first, second);
+      // Exactly the original single-contribution arithmetic, including +0.
+      policy.Store(policy.Combine(policy.Initial(context, batch, second),
+                                  policy.Term(context, batch, first, second)), batch, second);
+    }
+    if (total - index <= step) break;
+    index += step;
+  }
+}
+
+template <typename T, typename Real>
+bool ExecuteDisjoint(const T* input, T* output, uint64_t source_size, uint64_t output_size,
+    const std::vector<layout::OwnerFiberSchedule>& schedules,
+    const std::vector<BoundCoefficient>& buffers, const std::vector<std::size_t>& parameters,
+    uint64_t batches, uint64_t output_bytes, const int64_t* descriptor, cudaStream_t stream) {
+  if (schedules.size() < 2 || schedules.size() > kDisjointRecords) return false;
+  for (const auto& buffer : buffers)
+    if (buffer.dtype != buffers.front().dtype) return false;
+  uint64_t blocks = 0;
+  for (const auto& schedule : schedules) {
+    if (schedule.contributions > 1) return false;
+    const auto total = batches * schedule.owners;
+    if (total != 0 && schedule.contributions != 0)
+      blocks += std::min<uint64_t>((total - 1) / 256 + 1, 65535);
+  }
+  if (blocks == 0 || blocks > 65535) return false;
+  auto launch = [&](auto type) {
+    using Raw = typename decltype(type)::type;
+    DisjointRecords<Raw> records{};
+    records.count = schedules.size();
+    for (std::size_t i = 0; i < schedules.size(); ++i) {
+      const auto schedule = schedules[i];
+      const auto parameter = parameters[i];
+      const auto total = batches * schedule.owners;
+      records.records[i] = {
+          parameter == buffers.size() ? nullptr : reinterpret_cast<const Raw*>(buffers[parameter].data),
+          parameter == buffers.size() ? 1 : buffers[parameter].count,
+          schedule.cursor, schedule.owners,
+          total == 0 || schedule.contributions == 0 ? 0 : std::min<uint64_t>((total - 1) / 256 + 1, 65535)};
+    }
+    if (output_bytes != 0) CheckCuda(cudaMemsetAsync(output, 0, output_bytes, stream), "accumulation");
+    DisjointSum<T, Real, Raw><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        input, output, source_size, output_size, batches, descriptor, records);
+    CheckCuda(cudaGetLastError(), "accumulation");
+  };
+  if (buffers.empty()) launch(std::type_identity<Real>{});
+  else arithmetic::VisitCoefficient<T, Real>(buffers.front().dtype, launch);
+  return true;
+}
+
+}  // namespace tensor0::stride::cuda::sum

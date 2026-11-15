@@ -1,4 +1,5 @@
 #include "execute/sum.cuh"
+#include "execute/disjoint_sum.cuh"
 #include "arithmetic.cuh"
 #include "../ffi/errors.h"
 #include "../ffi/buffers.h"
@@ -28,9 +29,9 @@ struct AccumulationPreparedState {
 
   AccumulationPreparedState(descriptor::DecodedLayout value, std::vector<uint64_t> sizes,
                             std::vector<Schedule> plans, std::vector<std::size_t> indices,
-                            std::size_t coefficients, std::size_t words, uint64_t scratch_capacity)
+                            std::size_t coefficients, std::size_t words, uint64_t scratch_capacity, bool disjoint)
       : decoded(std::move(value)), counts(std::move(sizes)), schedules(std::move(plans)),
-        parameters(std::move(indices)), coefficient_count(coefficients), word_count(words), capacity(scratch_capacity) {
+        parameters(std::move(indices)), coefficient_count(coefficients), word_count(words), capacity(scratch_capacity), outputs_disjoint(disjoint) {
     accumulation_prepared_created_count.fetch_add(1, std::memory_order_relaxed);
   }
   AccumulationPreparedState(const AccumulationPreparedState&) = delete;
@@ -46,13 +47,14 @@ struct AccumulationPreparedState {
   const std::size_t coefficient_count;
   const std::size_t word_count;
   const uint64_t capacity;
+  const bool outputs_disjoint;
 };
 
 ffi::TypeId AccumulationPreparedState::id = {};
 const ffi::TypeInfo kAccumulationPreparedTypeInfo = ffi::MakeTypeInfo<AccumulationPreparedState>();
 
 ffi::ErrorOr<std::unique_ptr<AccumulationPreparedState>> InstantiateAccumulation(
-    ffi::Span<const int64_t> words, ffi::Span<const int64_t> coefficient_records) {
+    ffi::Span<const int64_t> words, ffi::Span<const int64_t> coefficient_records, int64_t outputs_disjoint = 0) {
   std::unique_ptr<AccumulationPreparedState> state;
   const auto error = ContainErrors([&] {
     auto decoded = descriptor::DecodeAccumulationLayout(words.begin(), words.size());
@@ -73,7 +75,7 @@ ffi::ErrorOr<std::unique_ptr<AccumulationPreparedState>> InstantiateAccumulation
     const auto capacity = layout::SumScratchCapacity(packed.schedules);
     state = std::make_unique<AccumulationPreparedState>(
         std::move(decoded), std::move(counts), std::move(packed.schedules),
-        std::move(parameters), coefficient_records.size(), packed.words.size(), capacity);
+        std::move(parameters), coefficient_records.size(), packed.words.size(), capacity, outputs_disjoint != 0);
   });
   if (error.failure()) return ffi::Unexpected(error);
   return std::move(state);
@@ -156,6 +158,9 @@ ffi::Error Accumulation(const AccumulationPreparedState* prepared,
         ValidateDisjointBuffers(buffer.data, BufferBytes(buffer.count, sizeof(Raw)), temporary, scratch_bytes);
       });
     }
+    if (prepared->outputs_disjoint && sum::ExecuteDisjoint<T, Real>(
+            input, output, decoded.source_size, decoded.output_size, prepared->schedules,
+            buffers, prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream)) return;
     sum::Execute<T, Real>(input, output, temporary, prepared->capacity,
                           decoded.source_size, decoded.output_size, prepared->schedules, buffers,
                           prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream, "accumulation");
@@ -166,7 +171,7 @@ ffi::Error Accumulation(const AccumulationPreparedState* prepared,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     Tensor0StrideCudaAccumulationInstantiateV1, tensor0::stride::cuda::accumulation::InstantiateAccumulation,
     ffi::Ffi::BindInstantiate().Attr<ffi::Span<const int64_t>>("layout")
-        .Attr<ffi::Span<const int64_t>>("coefficient_records"));
+        .Attr<ffi::Span<const int64_t>>("coefficient_records").Attr<int64_t>("outputs_disjoint"));
 
 extern "C" void* Tensor0StrideCudaAccumulationInstantiateV1Handler() {
   return reinterpret_cast<void*>(&Tensor0StrideCudaAccumulationInstantiateV1);

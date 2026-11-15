@@ -245,3 +245,24 @@ def test_map_and_dot_lowering_real_bridge_pack_from_host_layout(monkeypatch, ope
         capacity = _native._stride_dot_scratch_capacity(semantic.tolist())
         assert captured["context"].avals_out[1].shape == (3, capacity)
         assert captured["options"]["result_layouts"] == ((0,), (1, 0))
+
+
+@pytest.mark.parametrize("disjoint", [False, True])
+def test_accumulation_disjoint_hint_reaches_cuda_attribute(monkeypatch, disjoint):
+    context, operands, kwargs = lowering_case("accumulation")
+    _, captured, _, _ = capture_lowering(monkeypatch, "accumulation", prepared=(1,))
+    _calls._cuda_accumulation_lowering(context, *operands, **kwargs, outputs_disjoint=disjoint)
+    assert captured["attributes"]["outputs_disjoint"] == np.int64(disjoint)
+
+
+@pytest.mark.parametrize("disjoint", [False, True])
+def test_accumulation_cuda_call_preserves_producer_hint(monkeypatch, disjoint):
+    captured = {}
+    def bind(source, **kwargs):
+        captured.update(kwargs)
+        return source
+    monkeypatch.setattr(_calls._cuda_accumulation_p, "bind", bind)
+    source = jax.numpy.ones((2, 3), dtype="float32")
+    _calls.execute_accumulation(source, layout=np.asarray([1]), output_size=3,
+                                platform="cuda", outputs_disjoint=disjoint)
+    assert captured["outputs_disjoint"] is disjoint

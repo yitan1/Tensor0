@@ -163,8 +163,7 @@ def execute_accumulation(
     output once and sums records in order. Cross-record overlap is legal; within
     each record, nonzero destination-stride map axes must pass the injectivity
     check. Internal producers may set outputs_disjoint only for injective maps
-    with mutually disjoint destination address sets. It affects CPU scheduling,
-    not arithmetic; CUDA deliberately retains its generic implementation.
+    with mutually disjoint destination address sets. It affects scheduling only, not arithmetic.
     This raw FFI call has no AD rule and no old-backend fallback.
     """
     return _execute_reduction(
@@ -194,7 +193,6 @@ def _execute_reduction(
         raise ValueError("coefficient record indices must fit nonnegative int64")
     result_dtype = source.dtype if dtype is None else jax.dtypes.canonicalize_dtype(dtype)
     if platform == "cuda":
-        # Producer scheduling metadata is CPU-only; CUDA keeps generic sums.
         primitive = _cuda_accumulation_p if operation == "accumulation" else _cuda_reduction_p
         # Preserve every unsigned protocol bit, including with JAX x64 disabled.
         if operation == "reduction":
@@ -204,6 +202,7 @@ def _execute_reduction(
             *(value if value.ndim == 0 else value.reshape((value.size,)) for value in coefficients),
             layout=tuple(int(word) for word in layout), output_size=output_size,
             dtype=result_dtype, coefficient_records=coefficient_records,
+            **({"outputs_disjoint": outputs_disjoint} if operation == "accumulation" else {}),
         )
         return result.reshape((*batch_shape, output_size))
     if platform != "cpu":
@@ -270,11 +269,11 @@ _cuda_update_p.def_abstract_eval(_cuda_update_abstract)
 mlir.register_lowering(_cuda_update_p, _cuda_update_lowering, platform="cuda")
 
 
-def _cuda_accumulation_abstract(source, *coefficients, layout, output_size, dtype, coefficient_records):
+def _cuda_accumulation_abstract(source, *coefficients, layout, output_size, dtype, coefficient_records, outputs_disjoint=False):
     return source.update(shape=(source.shape[0], output_size), dtype=dtype, weak_type=False)
 
 
-def _cuda_accumulation_lowering(context, source, *coefficients, layout, output_size, dtype, coefficient_records):
+def _cuda_accumulation_lowering(context, source, *coefficients, layout, output_size, dtype, coefficient_records, outputs_disjoint=False):
     target = cuda_accumulation_target(context.avals_in[0].dtype, dtype,
                                       *(value.dtype for value in context.avals_in[1:]))
     words = np.asarray(_native._stride_prepare_layout("accumulation", layout), dtype=np.int64)
@@ -292,7 +291,8 @@ def _cuda_accumulation_lowering(context, source, *coefficients, layout, output_s
         target, operand_layouts=tuple(tuple(reversed(range(value.ndim))) for value in ordered_avals),
         result_layouts=((1, 0), (1, 0)),
     )(context, source, metadata, *coefficients, layout=words,
-      coefficient_records=np.asarray(coefficient_records, dtype=np.int64))
+      coefficient_records=np.asarray(coefficient_records, dtype=np.int64),
+      outputs_disjoint=np.int64(outputs_disjoint))
     return results[:1]
 
 
