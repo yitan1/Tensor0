@@ -16,10 +16,10 @@ void Require(bool condition, const std::string& message) {
 }
 void Cuda(cudaError_t status) { Require(status == cudaSuccess, cudaGetErrorString(status)); }
 std::unique_ptr<State> Prepare(const std::vector<int64_t>& words,
-                               const std::vector<int64_t>& records) {
+                               const std::vector<int64_t>& records, bool disjoint = false) {
   const auto created = Tensor0StrideCudaAccumulationPreparedCreatedCount();
   auto state = native::InstantiateAccumulation({words.data(), words.size()},
-                                                {records.data(), records.size()});
+                                                {records.data(), records.size()}, disjoint);
   Require(state.has_value(), "valid Accumulation plan rejected: " +
           (state.has_value() ? std::string{} : state.error().message()));
   Require(Tensor0StrideCudaAccumulationPreparedCreatedCount() == created + 1,
@@ -296,6 +296,27 @@ void Successes() {
   }
 }
 
+void FullWriteValidation() {
+  Harness h;
+  h.words = {1,8,8,3, 1,0,0,4,1,2, 1,4,1,4,1,2, 1,0,0,0,1,1};
+  h.indices = {0,2};
+  h.operand_count = 2;
+  h.Upload();
+  auto state = Prepare(h.words, h.indices, true);
+  Require(state->full_write, "disjoint single contributions cover the output");
+  // Validate even the last coefficient, bound to an empty record.
+  h.second.dtype = XLA_FFI_DataType_S64;
+  h.Reject(state.get(), "coefficient dtype");
+  h.second.dtype = XLA_FFI_DataType_F32;
+  h.second.data = h.result.data;
+  h.Reject(state.get(), "overlap");
+  h.second.data = h.arena + 400;
+  h.scratch_shape[1] = 1;
+  h.Reject(state.get(), "scratch capacity");
+  h.scratch_shape[1] = 0;
+  h.Expect(state.get(), {2,5,4,6,6,7,8,8});
+}
+
 void RawOwnedFiberAddresses() {
   // Unnormalized axes: only the first output stride selects an owner;
   // negative source strides and zero-stride singleton axes remain visible.
@@ -464,7 +485,7 @@ int main() {
     Cuda(status);
     const auto created = Tensor0StrideCudaAccumulationPreparedCreatedCount();
     const auto destroyed = Tensor0StrideCudaAccumulationPreparedDestroyedCount();
-    Classifier(); InvalidStaticPlans(); Rejections(); Successes(); RawOwnedFiberAddresses(); RejectRawCollisions(); ReuseCoefficients(); SparseMapReuse(); StreamDependency();
+    Classifier(); InvalidStaticPlans(); Rejections(); Successes(); FullWriteValidation(); RawOwnedFiberAddresses(); RejectRawCollisions(); ReuseCoefficients(); SparseMapReuse(); StreamDependency();
     Require(Tensor0StrideCudaAccumulationPreparedCreatedCount() - created ==
             Tensor0StrideCudaAccumulationPreparedDestroyedCount() - destroyed,
             "Accumulation prepared state leaked");

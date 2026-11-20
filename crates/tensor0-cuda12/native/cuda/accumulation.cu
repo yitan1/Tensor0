@@ -22,6 +22,19 @@ using Schedule = layout::OwnerFiberSchedule;
 namespace {
 std::atomic<uint64_t> accumulation_prepared_created_count{0};
 std::atomic<uint64_t> accumulation_prepared_destroyed_count{0};
+
+bool IsFullWrite(bool outputs_disjoint, uint64_t output_size,
+                 const std::vector<Schedule>& schedules) {
+  if (!outputs_disjoint) return false;
+  // The decoded owners are injective and in bounds. The existing promise
+  // rules out overlap between records, so cardinality proves coverage.
+  uint64_t owners = 0;
+  for (const auto& schedule : schedules) {
+    if (schedule.contributions == 0) continue;
+    if (schedule.contributions != 1 || !layout::CheckedAdd(owners, schedule.owners, &owners)) return false;
+  }
+  return owners == output_size;
+}
 }  // namespace
 
 struct AccumulationPreparedState {
@@ -31,7 +44,9 @@ struct AccumulationPreparedState {
                             std::vector<Schedule> plans, std::vector<std::size_t> indices,
                             std::size_t coefficients, std::size_t words, uint64_t scratch_capacity, bool disjoint)
       : decoded(std::move(value)), counts(std::move(sizes)), schedules(std::move(plans)),
-        parameters(std::move(indices)), coefficient_count(coefficients), word_count(words), capacity(scratch_capacity), outputs_disjoint(disjoint) {
+        parameters(std::move(indices)), coefficient_count(coefficients), word_count(words),
+        capacity(scratch_capacity), outputs_disjoint(disjoint),
+        full_write(IsFullWrite(outputs_disjoint, decoded.output_size, schedules)) {
     accumulation_prepared_created_count.fetch_add(1, std::memory_order_relaxed);
   }
   AccumulationPreparedState(const AccumulationPreparedState&) = delete;
@@ -48,6 +63,7 @@ struct AccumulationPreparedState {
   const std::size_t word_count;
   const uint64_t capacity;
   const bool outputs_disjoint;
+  const bool full_write;
 };
 
 ffi::TypeId AccumulationPreparedState::id = {};
@@ -160,7 +176,8 @@ ffi::Error Accumulation(const AccumulationPreparedState* prepared,
     }
     if (prepared->outputs_disjoint && sum::ExecuteDisjoint<T, Real>(
             input, output, decoded.source_size, decoded.output_size, prepared->schedules,
-            buffers, prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream)) return;
+            buffers, prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream,
+            prepared->full_write)) return;
     sum::Execute<T, Real>(input, output, temporary, prepared->capacity,
                           decoded.source_size, decoded.output_size, prepared->schedules, buffers,
                           prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream, "accumulation");

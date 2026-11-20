@@ -20,12 +20,15 @@ def _strided_affine_transform(
     destination_subblocks: tuple[_native.SubblockStructure, ...],
     entries: Iterable[tuple[int, int, object]], permutation: tuple[int, ...],
     output_size: int, result_dtype: DTypeLike, shape_error: str,
+    source_subblocks_partitioned: bool = False,
 ) -> Array:
     """Transform packed subblocks into fresh storage, preserving storage batches.
 
     Producers supply injective, mutually disjoint destination subblocks;
-    unselected storage stays zero and repeated source reads are allowed. Native
-    checks address safety, not cross-record uniqueness. Coefficients are scalars
+    unselected storage stays zero and repeated source reads are allowed. Set
+    source_subblocks_partitioned only for injective, mutually disjoint source
+    subblocks; only unique selections then prove disjoint transpose writes.
+    Native checks address safety, not cross-record uniqueness. Coefficients are scalars
     shared across batches, normalized against source dtype without serialization.
     With no coefficients, Copy preserves identity bits. Otherwise accumulation
     initializes output once and binds None/zero/one/general scaling per record.
@@ -42,6 +45,8 @@ def _strided_affine_transform(
                         or sorted(permutation) != list(range(len(permutation)))):
         raise ValueError("affine transform permutation must contain each source axis once")
     records = []
+    source_indices = set()
+    sources_disjoint = source_subblocks_partitioned
     destination_indices = set()
     outputs_disjoint = True
     coefficients = []
@@ -53,6 +58,9 @@ def _strided_affine_transform(
             raise ValueError("affine transform subblock index is out of bounds")
         source_subblock = source_subblocks[source_index]
         destination_subblock = destination_subblocks[destination_index]
+        if sources_disjoint:
+            sources_disjoint = source_index not in source_indices
+            source_indices.add(source_index)
         # Destination subblocks partition the producer's layout. Repeated
         # selections remain legal weighted sums, but cannot run independently.
         if destination_index in destination_indices:
@@ -83,7 +91,7 @@ def _strided_affine_transform(
         return copy_p.bind(source, **parameters)
     return accumulation_p.bind(
         source, *coefficients, coefficient_records=tuple(coefficient_records),
-        outputs_disjoint=outputs_disjoint, **parameters,
+        outputs_disjoint=outputs_disjoint, sources_disjoint=sources_disjoint, **parameters,
     )
 
 
@@ -107,6 +115,7 @@ def _strided_tree_transform(
             permutation=permutation, output_size=destination_layout.total_dim,
             result_dtype=result_dtype,
             shape_error="Abelian tree transform subblock shapes are inconsistent",
+            source_subblocks_partitioned=isinstance(source_layout, _native.DegeneracyStructure),
         )
     if transformer.kind == "generic":
         return _strided_grouped_transform(
@@ -181,6 +190,7 @@ def _strided_grouped_transform(
             entries=direct_entries, permutation=permutation,
             output_size=destination_layout.total_dim, result_dtype=result_dtype,
             shape_error="generic tree transform destination subblock shapes are inconsistent",
+            source_subblocks_partitioned=isinstance(source_layout, _native.DegeneracyStructure),
         )
         if not groups:
             return result

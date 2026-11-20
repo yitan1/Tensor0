@@ -255,6 +255,7 @@ def _permute_to_adjoint_destination(
         output_size=destination_layout.total_dim,
         result_dtype=result_dtype,
         shape_error="adjoint destination subblock shape is inconsistent",
+        source_subblocks_partitioned=True,
     )
     return TensorMap(destination_space, output)
 
@@ -318,6 +319,7 @@ def twist(
             output_size=degeneracystructure.total_dim,
             result_dtype=data.dtype,
             shape_error="twist source and destination subblock shapes differ",
+            source_subblocks_partitioned=True,
         ),
     )
 
@@ -369,6 +371,7 @@ def flip(
             output_size=dst_degeneracy.total_dim,
             result_dtype=result_dtype,
             shape_error="flip source and destination subblock shapes differ",
+            source_subblocks_partitioned=True,
         ),
     )
 

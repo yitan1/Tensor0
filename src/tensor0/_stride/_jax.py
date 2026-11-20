@@ -186,11 +186,12 @@ def _require_inexact_ad_dtypes(*dtypes):
 
 
 def _accumulation_jvp(primals, tangents, *, records, output_size, dtype, coefficient_records=(),
-                      outputs_disjoint=False):
+                      outputs_disjoint=False, sources_disjoint=False):
     source, *coefficients = primals
     source_tangent, *coefficient_tangents = tangents
     parameters = dict(records=records, output_size=output_size, dtype=dtype,
-                      coefficient_records=coefficient_records, outputs_disjoint=outputs_disjoint)
+                      coefficient_records=coefficient_records, outputs_disjoint=outputs_disjoint,
+                      sources_disjoint=sources_disjoint)
     primal = accumulation_p.bind(*primals, **parameters)
     if not jnp.issubdtype(primal.dtype, jnp.inexact):
         return primal, ad.Zero(jax.typeof(primal).to_tangent_aval())
@@ -209,7 +210,7 @@ def _accumulation_jvp(primals, tangents, *, records, output_size, dtype, coeffic
         contribution = accumulation_p.bind(
             source, *(value for _, value in active), records=tuple(records[index] for index, _ in active),
             coefficient_records=tuple(range(len(active))), output_size=output_size, dtype=dtype,
-            outputs_disjoint=outputs_disjoint,
+            outputs_disjoint=outputs_disjoint, sources_disjoint=sources_disjoint,
         )
         tangent = contribution if tangent is None else tangent + contribution
     if tangent is None:
@@ -218,9 +219,9 @@ def _accumulation_jvp(primals, tangents, *, records, output_size, dtype, coeffic
 
 
 def _accumulation_transpose(cotangent, source, *coefficients, records, output_size, dtype,
-                            coefficient_records=(), outputs_disjoint=False):
-    # Swapping source/destination can introduce shared gradient writes even
-    # when the primal output maps are independent. Do not forward the proof.
+                            coefficient_records=(), outputs_disjoint=False, sources_disjoint=False):
+    # Each proof applies to its own side: injective within records and
+    # nonoverlapping across records. Reversing the maps swaps the proofs.
     source_active = ad.is_undefined_primal(source)
     active = tuple(ad.is_undefined_primal(value) for value in coefficients)
     source_aval = source.aval if source_active else jax.typeof(source)
@@ -247,6 +248,7 @@ def _accumulation_transpose(cotangent, source, *coefficients, records, output_si
         source_gradient = accumulation_p.bind(
             cotangent, *coefficients, records=reverse_records, coefficient_records=coefficient_records,
             output_size=source_aval.shape[-1], dtype=source_aval.dtype,
+            outputs_disjoint=sources_disjoint, sources_disjoint=outputs_disjoint,
         )
     coefficient_gradients = []
     for index, value, undefined in zip(coefficient_records, coefficient_avals, active, strict=True):
@@ -673,7 +675,8 @@ def _lower_copy(context, source, *, platform="cpu", **parameters):
 
 
 def _lower_accumulation(context, *arguments, records, output_size, dtype, coefficient_records=(),
-                        outputs_disjoint=False, platform="cpu"):
+                        outputs_disjoint=False, sources_disjoint=False, platform="cpu"):
+    # The read-side proof is only used by AD, not by the native call.
     function = partial(_partitioned_accumulation, records, output_size, dtype, coefficient_records,
                        outputs_disjoint, platform)
     return _lower(function, context, *arguments)

@@ -15,7 +15,7 @@ template <typename Raw> struct DisjointRecords {
   std::size_t count;
 };
 
-template <typename T, typename Real, typename Raw>
+template <bool FullWrite, typename T, typename Real, typename Raw>
 __global__ void DisjointSum(const T* input, T* output, uint64_t source_size,
     uint64_t output_size, uint64_t batches, const int64_t* descriptor,
     DisjointRecords<Raw> records) {
@@ -45,12 +45,18 @@ __global__ void DisjointSum(const T* input, T* output, uint64_t source_size,
   for (uint64_t index = selected_block * blockDim.x + threadIdx.x; index < total;) {
     const uint64_t batch = index / record.owners;
     const auto context = policy.Begin(batch);
-    if (policy.Active(context)) {
+    const bool active = policy.Active(context);
+    if (FullWrite || active) {
       int64_t first = packed[2], second = packed[3];
       owner_fiber::Address(packed, index % record.owners, false, first, second);
-      // Exactly the original single-contribution arithmetic, including +0.
-      policy.Store(policy.Combine(policy.Initial(context, batch, second),
-                                  policy.Term(context, batch, first, second)), batch, second);
+      if constexpr (FullWrite) {
+        // Even an inactive owner must write, without evaluating its term.
+        policy.Store(active ? policy.Combine(T{}, policy.Term(context, batch, first, second))
+                            : T{}, batch, second);
+      } else {
+        policy.Store(policy.Combine(policy.Initial(context, batch, second),
+                                    policy.Term(context, batch, first, second)), batch, second);
+      }
     }
     if (total - index <= step) break;
     index += step;
@@ -61,7 +67,8 @@ template <typename T, typename Real>
 bool ExecuteDisjoint(const T* input, T* output, uint64_t source_size, uint64_t output_size,
     const std::vector<layout::OwnerFiberSchedule>& schedules,
     const std::vector<BoundCoefficient>& buffers, const std::vector<std::size_t>& parameters,
-    uint64_t batches, uint64_t output_bytes, const int64_t* descriptor, cudaStream_t stream) {
+    uint64_t batches, uint64_t output_bytes, const int64_t* descriptor, cudaStream_t stream,
+    bool full_write) {
   if (schedules.size() < 2 || schedules.size() > kDisjointRecords) return false;
   for (const auto& buffer : buffers)
     if (buffer.dtype != buffers.front().dtype) return false;
@@ -87,9 +94,15 @@ bool ExecuteDisjoint(const T* input, T* output, uint64_t source_size, uint64_t o
           schedule.cursor, schedule.owners,
           total == 0 || schedule.contributions == 0 ? 0 : std::min<uint64_t>((total - 1) / 256 + 1, 65535)};
     }
-    if (output_bytes != 0) CheckCuda(cudaMemsetAsync(output, 0, output_bytes, stream), "accumulation");
-    DisjointSum<T, Real, Raw><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
-        input, output, source_size, output_size, batches, descriptor, records);
+    const auto grid = static_cast<unsigned>(blocks);
+    if (full_write) {
+      DisjointSum<true, T, Real, Raw><<<grid, 256, 0, stream>>>(
+          input, output, source_size, output_size, batches, descriptor, records);
+    } else {
+      if (output_bytes != 0) CheckCuda(cudaMemsetAsync(output, 0, output_bytes, stream), "accumulation");
+      DisjointSum<false, T, Real, Raw><<<grid, 256, 0, stream>>>(
+          input, output, source_size, output_size, batches, descriptor, records);
+    }
     CheckCuda(cudaGetLastError(), "accumulation");
   };
   if (buffers.empty()) launch(std::type_identity<Real>{});

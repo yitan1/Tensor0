@@ -269,19 +269,26 @@ def test_update_both_input_vjp_and_coefficient_jvp(cuda_device, dtype):
 
 
 # Cover every dtype pair with per-batch weights; broadcast shapes need one pair.
+@pytest.mark.parametrize("full_write", [False, True], ids=["holes", "full"])
 @pytest.mark.parametrize("storage,coefficient,shape",
                          [(storage, coefficient, (3,)) for storage, coefficient in MATRIX]
                          + [("float32", "float32", shape) for shape in ((), (1,))])
-def test_disjoint_weighted_records(cuda_device, storage, coefficient, shape):
+def test_disjoint_weighted_records(cuda_device, storage, coefficient, shape, full_write):
+    size = 5 if full_write else 8
+    last = 4 if full_write else 6
     records = (AffineRecord((0,), (1,), 0, (1,), 0),
                AffineRecord((2,), (-1,), 1, (2,), 1),
                AffineRecord((), (), 2, (), 0),
-               AffineRecord((2,), (0,), 3, (-2,), 6))
+               AffineRecord((2,), (0,), 3, (-2,), last))
     with jax.enable_x64():
         source = np.arange(12).reshape(3, 4).astype(storage) + 1
-        source[:, :2] = np.nan  # zero weights must not read these terms
         if storage.startswith("complex"):
-            source += 1j * source
+            source.imag = source.real
+        source[:, 0] = np.nan  # zero weights must not evaluate these terms
+        source[:, 1] = np.inf
+        source[:, 2] = -0.0  # An active identity term still adds to +0.
+        if storage.startswith("complex"):
+            source[:, 2].imag = -0.0
         weight = np.full(shape, -2, coefficient)
         if shape == (3,):
             weight[:] = [0, 1, -2]
@@ -291,15 +298,16 @@ def test_disjoint_weighted_records(cuda_device, storage, coefficient, shape):
         args = tuple(jax.device_put(v, cuda_device) for v in (source, *values))
         def operation(s, zero, weight, disjoint):
             return _jax.accumulation_p.bind(
-                s, zero, zero, weight, records=records, output_size=8,
+                s, zero, zero, weight, records=records, output_size=size,
                 dtype=s.dtype, coefficient_records=(0, 1, 3), outputs_disjoint=disjoint)
         batched = jax.jit(lambda *a: operation(*a, True))(*args)
         general = jax.jit(lambda *a: operation(*a, False))(*args)
-        expected = np.zeros((3, 8), storage)
-        expected[:, 0] = source[:, 2]
-        expected[:, 4] = expected[:, 6] = weight.reshape(-1) * source[:, 3]
+        expected = np.zeros((3, size), storage)
+        expected[:, last - 2] = expected[:, last] = weight.reshape(-1) * source[:, 3]
         np.testing.assert_array_equal(batched, expected)
         np.testing.assert_array_equal(batched, general)
+        assert not np.signbit(np.asarray(batched)[:, :2].real).any()
+        assert not np.signbit(np.asarray(batched)[:, :2].imag).any()
 
 
 def _check_disjoint(cuda_device, source, records, size, coefficients=(), indices=()):
@@ -339,26 +347,25 @@ def test_disjoint_multiple_blocks_and_tail(cuda_device):
 @pytest.mark.parametrize("count", [64, 65])
 def test_disjoint_record_limit(cuda_device, count):
     # The 65th nonempty record must survive the parameter-table fallback.
-    records = tuple(AffineRecord((), (), i, (), 2 * i + 1) for i in range(count))
-    _check_disjoint(cuda_device, np.arange(count, dtype=np.float32) + 1,
-                    records, 2 * count + 2)
+    records = tuple(AffineRecord((), (), i, (), i) for i in range(count))
+    _check_disjoint(cuda_device, np.arange(count, dtype=np.float32) + 1, records, count)
 
 
 def test_disjoint_mixed_coefficient_dtype_fallback(cuda_device):
     records = (AffineRecord((257,), (0,), 0, (1,), 1),
-               AffineRecord((3,), (-1,), 3, (1,), 260),
+               AffineRecord((3,), (-1,), 3, (1,), 258),
                AffineRecord((), (), 4, (), 0))
     _check_disjoint(cuda_device, np.arange(10, dtype=np.float32).reshape(2, 5),
-                    records, 265, (np.array([2, -1], np.int32), np.array(0.5, np.float32)),
+                    records, 261, (np.array([2, -1], np.int32), np.array(0.5, np.float32)),
                     (0, 1))
 
 
 def test_disjoint_multiple_contributions_fallback(cuda_device):
     # Repeated destinations are confined to the first record's own fibers.
-    records = (AffineRecord((3, 257), (257, 1), 0, (0, 1), 1),
-               AffineRecord((2,), (0,), 771, (1,), 260))
+    records = (AffineRecord((3, 257), (257, 1), 0, (0, 1), 0),
+               AffineRecord((2,), (0,), 771, (1,), 257))
     _check_disjoint(cuda_device, np.arange(772, dtype=np.float32) % 7,
-                    records, 264, (np.array(-2, np.float32),), (0,))
+                    records, 259, (np.array(-2, np.float32),), (0,))
 
 
 @pytest.mark.parametrize("case", ["empty-batch", "all-empty", "no-records"])
