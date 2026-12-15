@@ -3,6 +3,7 @@ from __future__ import annotations
 from math import prod
 from numbers import Real
 
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -22,7 +23,10 @@ def to_dense(tensor: TensorMap) -> jnp.ndarray:
 
     dense_shape = _dense_shape(tensor.space)
     storage = _require_jax_storage_data(tensor.storage.data, "to_dense()")
-    dense = jnp.zeros(dense_shape, dtype=storage.dtype)
+    # Native fusion coefficients are real doubles. Accumulate overlapping trees
+    # at their JAX precision before rounding once to the output dtype.
+    work_dtype = jnp.result_type(storage, jax.dtypes.canonicalize_dtype(float))
+    dense = jnp.zeros(dense_shape, dtype=work_dtype)
     sectorstructure = get_sectorstructure(tensor.space)
     degeneracystructure = get_degeneracystructure(tensor.space)
 
@@ -43,7 +47,7 @@ def to_dense(tensor: TensorMap) -> jnp.ndarray:
         dense_block = _interleaved_product(reduced, coeff, axes)
         dense = dense.at[_dense_slices(axes)].add(dense_block)
 
-    return dense
+    return dense.astype(jnp.result_type(storage, 0.0))
 
 
 def from_dense(
@@ -85,7 +89,7 @@ def from_dense(
                 tuple(subblock.strides),
                 subblock.offset,
             ),
-            StridedView.from_dense(reduced, tuple(subblock.sizes)),
+            StridedView.from_dense(reduced.astype(storage.dtype), tuple(subblock.sizes)),
         ).data
 
     result = TensorMap(space, storage)

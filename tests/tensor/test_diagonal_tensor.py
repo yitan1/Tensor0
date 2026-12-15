@@ -272,6 +272,69 @@ def test_diagonal_tensormap_supports_all_composition_combinations():
     assert_tensormap_blocks_allclose(right_mixed, expected)
 
 
+@pytest.mark.parametrize("spec", [U1Irrep, SU2Irrep, FermionParity])
+@pytest.mark.parametrize("left", [True, False])
+def test_mixed_diagonal_scales_rectangular_blocks_and_gradients(spec, left):
+    p = space(spec, {0: 3, 1: 2})
+    q = space(spec, {0: 2, 1: 4})
+    target = hom([p], [q])
+    data = jnp.arange(tensor0.storage_dim(target), dtype=jnp.float32) + 1j
+    x = TensorMap(target, data)
+    bond = p if left else q
+    d = DiagonalTensorMap(bond, jnp.arange(tensor0.reduced_dim(bond), dtype=jnp.float32))
+
+    def apply(x, d):
+        return d @ x if left else x @ d
+
+    def expanded(x, d):
+        return apply(x, d.to_tensor_map())
+
+    actual = jax.jit(apply)(x, d)
+    assert actual.space == target and actual.dtype == data.dtype
+    assert_tensormap_blocks_allclose(actual, expanded(x, d))
+    assert not any(e.primitive.name == "dot_general" for e in jax.make_jaxpr(apply)(x, d).jaxpr.eqns)
+    cotangent = TensorMap(target, data * 1j)
+    actual_grads = jax.vjp(apply, x, d)[1](cotangent)
+    expected_grads = jax.vjp(expanded, x, d)[1](cotangent)
+    for got, expected in zip(actual_grads, expected_grads, strict=True):
+        assert_allclose(got.storage.data, expected.storage.data)
+
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("left", [False, True])
+def test_mixed_diagonal_dual_runs_and_missing_sectors(gap, left):
+    bond = space(U1Irrep, {0: 2, 1: 2, 2: 2, 3: 3}).dual()
+    dims = {0: 3, 1: 3, 2: 3, 3: 2}
+    if gap:
+        del dims[1]
+    outer = space(U1Irrep, dims).dual()
+    target = hom([bond], [outer]) if left else hom([outer], [bond])
+    x = TensorMap(target, jnp.arange(tensor0.storage_dim(target), dtype=jnp.float32))
+    d = DiagonalTensorMap(bond, jnp.arange(1, 10, dtype=jnp.float32))
+
+    def apply(diagonal):
+        return diagonal @ x if left else x @ diagonal
+
+    def expanded(diagonal):
+        return apply(diagonal.to_tensor_map())
+
+    actual, pullback = jax.vjp(jax.jit(apply), d)
+    expected, reference = jax.vjp(expanded, d)
+    assert_tensormap_blocks_allclose(actual, expected)
+    assert_allclose(pullback(x)[0].storage.data, reference(x)[0].storage.data)
+
+
+def test_mixed_diagonal_empty_product_preserves_dtype_and_space():
+    p = space(U1Irrep, {0: 2})
+    q = space(U1Irrep, {1: 3})
+    x = tensor0.zeros(hom([p], [q]), dtype=jnp.float32)
+    left = DiagonalTensorMap(p, jnp.ones(2, dtype=jnp.complex64))
+    right = DiagonalTensorMap(q, jnp.ones(3, dtype=jnp.complex64))
+    for result in (left @ x, x @ right):
+        assert result.space == x.space and result.dtype == jnp.complex64
+        assert result.storage.data.size == 0
+
+
 def test_diagonal_tensormap_comparisons_use_mathematical_values():
     diagonal = _u1_diagonal()
     expanded = diagonal.to_tensor_map()

@@ -10,6 +10,7 @@ import tensor0
 import tensor0.structure.spaces as spaces_module
 import tensor0.tensor as tensor_api
 import tensor0.tensor._blocks as blocks_module
+import tensor0.tensor._metric as metric_module
 import tensor0.tensor.constructors as constructors_module
 import tensor0.tensor.dense as dense_module
 import tensor0.tensor.tensor_map as tensor_map_module
@@ -48,6 +49,7 @@ from tests.cases import (
     float_data_for,
     tensor_map_cases,
 )
+from tests.stride.support.availability import check_cuda_rejection
 
 
 def _u1_hom():
@@ -685,6 +687,28 @@ def test_dense_conversion_matches_su2_half_operator_convention():
     assert_allclose(rebuilt.storage.data, tensor.storage.data)
 
 
+@pytest.mark.filterwarnings("error::FutureWarning")
+@pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.bool_, jnp.int32, jnp.float16, jnp.bfloat16, jnp.float32, jnp.complex64])
+def test_dense_su2_accumulates_overlapping_trees_before_casting(dtype, x64):
+    half = space(SU2Irrep, {1: 1})
+    target = hom((half,) * 4, ())
+    with jax.enable_x64(x64):
+        data = jnp.ones(2, dtype=dtype)
+        if check_cuda_rejection(data, lambda: to_dense(TensorMap(target, data)), op="copy"):
+            return
+        dense = jax.jit(lambda x: to_dense(TensorMap(target, x)))(data)
+        expected_dtype = jnp.result_type(data, 0.0)
+        assert dense.dtype == expected_dtype
+        # Both singlet and triplet channels contribute to this component.
+        expected = jnp.asarray(0.5 - 1 / np.sqrt(12), dtype=expected_dtype)
+        np.testing.assert_allclose(dense[0, 1, 0, 1], expected, rtol=2e-7)
+        rebuilt = from_dense(target, dense)
+        assert rebuilt.dtype == expected_dtype
+        np.testing.assert_allclose(rebuilt.storage.data, jnp.ones(2, dtype=expected_dtype),
+                                   rtol=4 * float(jnp.finfo(expected_dtype).eps))
+
+
 def _gather_materialize(view):
     addresses = np.asarray([
         view.offset + sum(index * stride for index, stride in zip(coordinates, view.strides, strict=True))
@@ -896,6 +920,7 @@ def test_trivial_core_paths_bypass_generic_layout_metadata(
     monkeypatch.setattr(blocks_module, "_blockstructure_items", explode)
     monkeypatch.setattr(blocks_module, "_find_blockstructure", explode)
     monkeypatch.setattr(constructors_module, "_blockstructure_items", explode)
+    monkeypatch.setattr(metric_module, "_blockstructure_items", explode)
 
     with monkeypatch.context() as context:
         context.setattr(tensor_map_module, "get_sectorstructure", explode)
@@ -910,6 +935,8 @@ def test_trivial_core_paths_bypass_generic_layout_metadata(
         identity_tensor = identity(ComplexSpace(3), dtype=jnp.float32)
 
         assert jnp.array_equal(to_dense(tensor), dense)
+        assert tensor.inner(tensor) == jnp.vdot(dense, dense)
+        assert_allclose(tensor.norm(), jnp.linalg.norm(dense))
         assert jnp.array_equal(matrix_tensor.storage.data, tensor.storage.data)
         assert jnp.array_equal(block_tensor.storage.data, tensor.storage.data)
         assert tensor.hasblock(())

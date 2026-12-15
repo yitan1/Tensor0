@@ -1,17 +1,48 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from itertools import groupby
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jax import Array
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
 from .. import _native
-from ..structure.layout import _blockstructure_items, _find_blockstructure
+from ..structure.layout import _blockstructure_items, _find_blockstructure, get_degeneracystructure
 from ..structure.sector_dict import SectorDict
 from ..structure.spaces import storage_dim
+from .storage import _require_jax_storage_data
+
+if TYPE_CHECKING:
+    from .tensor_map import TensorMap
+
+
+def _matrix_runs(tensor: TensorMap, *, max_block_size: int | None = None) -> Iterator[Array]:
+    """Batch contiguous equal shapes in canonical sector order, without a gather."""
+    if tensor.space.sector_spec == _native.Trivial:
+        for _, block in tensor.blocks():
+            yield block
+        return
+
+    data = _require_jax_storage_data(tensor.storage.data, "blocks()")
+    blocks = get_degeneracystructure(tensor.space).blockstructure
+    for shape, group in groupby(blocks, key=lambda b: (b.row_dim, b.col_dim)):
+        if max_block_size is not None and shape[0] * shape[1] > max_block_size:
+            for block in group:
+                yield data[block.start : block.stop].reshape(shape)
+            continue
+        run = list(group)
+        batch = (len(run),) if len(run) > 1 else ()
+        yield data[run[0].start : run[-1].stop].reshape((*batch, *shape))
+
+
+def _pack_runs(parts: list[Array], empty_dtype: jnp.dtype) -> Array:
+    """Flatten run results in canonical sector order without a sector lookup."""
+    if not parts:
+        return jnp.zeros((0,), dtype=empty_dtype)
+    return jnp.concatenate([part.reshape(-1) for part in parts])
 
 
 def pack_complete_blocks(
@@ -124,29 +155,6 @@ def pack_blocks(
                     f"block {coupled} has shape {actual_shape}; "
                     f"expected {expected_shape}",
                 )
-        flat_blocks.append(jnp.reshape(value, (-1,)))
-
-    if flat_blocks:
-        return jnp.concatenate(tuple(flat_blocks), axis=0)
-    return jnp.zeros((0,), dtype=dtype)
-
-
-def _packed_sector_values(
-    space: _native.ElementarySpace,
-    sector_arrays: Mapping[tuple[int, ...], Array],
-    *,
-    dtype: DTypeLike | None,
-) -> Array:
-    flat_blocks: list[Array] = []
-    for sector, dim in space.sectors:
-        value = sector_arrays[sector]
-        actual_shape = tuple(getattr(value, "shape", ()))
-        expected_shape = (dim,)
-        if actual_shape != expected_shape:
-            raise ValueError(
-                f"sector vector block {sector} has shape {actual_shape}; "
-                f"expected {expected_shape}",
-            )
         flat_blocks.append(jnp.reshape(value, (-1,)))
 
     if flat_blocks:

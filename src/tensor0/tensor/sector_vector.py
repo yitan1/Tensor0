@@ -15,6 +15,7 @@ from ..structure.spaces import _normalize_sector_key, reduced_dim, space as _spa
 from .storage import (
     VectorStorage,
     _pytree_vector_storage,
+    _require_jax_storage_data,
     _require_unbatched_storage,
     _validate_vector_storage_data,
 )
@@ -60,13 +61,13 @@ class SectorVector:
         return self.blocksectors
 
     def values(self) -> Iterator[Array]:
-        _require_unbatched_storage(self.storage.data, "values()")
-        return (self.storage.data[sector_slice] for sector_slice in self.structure.values())
+        data = _require_jax_storage_data(self.storage.data, "values()")
+        return (data[sector_slice] for sector_slice in self.structure.values())
 
     def pairs(self) -> Iterator[tuple[tuple[int, ...], Array]]:
-        _require_unbatched_storage(self.storage.data, "pairs()")
+        data = _require_jax_storage_data(self.storage.data, "pairs()")
         return (
-            (sector, self.storage.data[sector_slice])
+            (sector, data[sector_slice])
             for sector, sector_slice in self.structure.items()
         )
 
@@ -79,7 +80,7 @@ class SectorVector:
         sector_slice = self.structure.get(key)
         if sector_slice is None:
             return default
-        return self.storage.data[sector_slice]
+        return _require_jax_storage_data(self.storage.data, "get()")[sector_slice]
 
     def block(self, coupled: int | tuple[int, ...]) -> Array:
         _require_unbatched_storage(self.storage.data, "block()")
@@ -88,7 +89,7 @@ class SectorVector:
             sector_slice = self.structure[key]
         except KeyError:
             raise KeyError(key) from None
-        return self.storage.data[sector_slice]
+        return _require_jax_storage_data(self.storage.data, "block()")[sector_slice]
 
     def blocks(self) -> tuple[tuple[tuple[int, ...], Array], ...]:
         return tuple(self.pairs())

@@ -41,6 +41,7 @@ from tests.cases import (
     float_data_for,
     tensor_map_matmul_cases,
 )
+from tests.numerics import assert_matrix_residual
 
 
 def _u1_hom():
@@ -281,6 +282,20 @@ def test_tensormap_inner_and_dot_conjugate_first_argument():
     assert_allclose(jnp.asarray(tensor_api.dot(left, right)), jnp.asarray(inner))
 
 
+def test_unit_weight_inner_uses_one_packed_dot():
+    target = _u1_hom()
+    x = TensorMap(target, jnp.arange(tensor0.storage_dim(target), dtype=jnp.float32) + 1j)
+    y = x.astype(jnp.complex64) * 2j
+    traced = jax.make_jaxpr(tensor0.inner)(x, y)
+    assert sum(e.primitive.name == "dot_general" for e in traced.jaxpr.eqns) == 1
+    assert_allclose(jax.jit(tensor0.inner)(x, y), jnp.vdot(x.storage.data, y.storage.data))
+
+
+def test_boolean_inner_preserves_per_sector_reduction():
+    x = tensor0.ones(_u1_hom(), dtype=jnp.bool_)
+    assert jax.jit(tensor0.inner)(x, x) == 2
+
+
 def test_tensormap_inner_norm_and_trace_use_su2_quantum_dimension_weights():
     factor = space(SU2Irrep, {0: 1, 1: 1})
     target = hom((factor,), (factor,))
@@ -310,6 +325,29 @@ def test_tensormap_inner_norm_and_trace_use_su2_quantum_dimension_weights():
     assert_allclose(jnp.asarray(tensor0.inner(left, right)), jnp.asarray(expected_inner))
     assert_allclose(jnp.asarray(tensor0.norm(left)), jnp.asarray(expected_norm))
     assert_allclose(jnp.asarray(tensor0.tr(left)), jnp.asarray(expected_trace))
+
+
+@pytest.mark.parametrize("dtype,values,expected", [
+    (jnp.float16, [40000, -26656], 32),
+    (jnp.bfloat16, [1024, -684], -4),
+])
+def test_low_precision_weighted_reductions_round_after_cancellation(dtype, values, expected):
+    factor = space(SU2Irrep, {1: 1, 2: 1})
+    target = hom((factor,), (factor,))
+    y = tensor0.ones(target, dtype=dtype)
+
+    def reduce(data):
+        x = TensorMap(target, data)
+        return x.tr(), x.inner(y)
+
+    data = jnp.array(values, dtype=dtype)
+    for run in (reduce, jax.jit(reduce)):
+        for result in run(data):
+            assert result.dtype == dtype
+            assert result == expected
+    gradient = jax.jit(jax.grad(lambda a: sum(reduce(a))))(data)
+    assert gradient.dtype == dtype
+    assert jnp.array_equal(gradient, jnp.array([4, 6], dtype=dtype))
 
 
 def test_tensormap_norm_supports_p_values_and_rejects_invalid_p():
@@ -392,6 +430,38 @@ def test_tensormap_adjoint_swaps_space_and_conjugates_blocks():
     for coupled, block in tensor.blocks():
         assert_allclose(result.block(coupled), jnp.conj(block.T))
     assert_allclose(tensor_api.adjoint(result).storage.data, tensor.storage.data)
+
+
+@pytest.mark.parametrize("family", [U1Irrep, SU2Irrep])
+def test_adjoint_batches_only_adjacent_equal_shapes(family):
+    rows = space(family, dict(enumerate((2, 2, 3, 2, 2))))
+    cols = space(family, dict(enumerate((3, 3, 2, 3, 3))))
+    target = hom((rows,), (cols,))
+    data = jnp.arange(tensor0.storage_dim(target), dtype=jnp.float32) + 1j
+
+    def adjoint(x):
+        return TensorMap(target, x).adjoint().storage.data
+
+    def reference(x):
+        return jnp.concatenate([
+            jnp.conj(block.T).reshape(-1) for _, block in TensorMap(target, x).blocks()
+        ])
+
+    graph = jax.make_jaxpr(adjoint)(data).jaxpr
+    assert sum(eq.primitive.name == "transpose" for eq in graph.eqns) == 3
+    assert jnp.array_equal(jax.jit(adjoint)(data), reference(data))
+    batch = jnp.stack((data, -data))
+    assert jnp.array_equal(jax.vmap(adjoint)(batch), jax.vmap(reference)(batch))
+    assert jnp.array_equal(jax.vjp(adjoint, data)[1](data)[0], jax.vjp(reference, data)[1](data)[0])
+
+
+def test_adjoint_preserves_explicit_storage_dtype_for_weak_input():
+    factor = space(U1Irrep, {0: 1, 1: 1})
+    data = jnp.full((2,), 1.0)
+    assert data.weak_type
+    result = TensorMap(hom((factor,), (factor,)), data).adjoint()
+    assert result.dtype == data.dtype
+    assert not result.storage.data.weak_type
 
 
 def test_tensormap_component_wrappers_preserve_space():
@@ -701,8 +771,9 @@ def test_inverse_matches_blockwise_oracle_and_two_sided_identities(
     assert result.space == hom(value.domain, value.codomain)
     for coupled, block in value.blocks():
         assert_allclose(result.block(coupled), jnp.linalg.inv(block))
-        assert_allclose(block @ result.block(coupled), jnp.eye(block.shape[0]))
-        assert_allclose(result.block(coupled) @ block, jnp.eye(block.shape[0]))
+        with jax.default_matmul_precision("highest"):
+            assert_matrix_residual(block @ result.block(coupled), jnp.eye(block.shape[0]))
+            assert_matrix_residual(result.block(coupled) @ block, jnp.eye(block.shape[0]))
 
 
 def test_inverse_preserves_reversed_multileg_product_space_metadata():
@@ -811,6 +882,18 @@ def test_pseudoinverse_default_rtol_matches_diagonal_reduced_blocks():
     assert_allclose(diagonal_result.block(2), jnp.asarray([[5.0e5]]))
 
 
+def test_pseudoinverse_cutoff_uses_global_max_and_matrix_dims_not_batch_size():
+    p = space(U1Irrep, {i: 2 for i in range(6)} | {6: 3})
+    blocks = {i: jnp.diag(jnp.array([5e-6, 2e-6], dtype=jnp.float32)) for i in range(6)}
+    blocks[6] = jnp.eye(3, dtype=jnp.float32)
+    x = tensor0.from_blocks(hom([p], [p]), blocks)
+    result = jax.jit(pseudoinverse)(x)
+    # The last block sets the global scale and the largest reduced dimension.
+    expected = jnp.diag(jnp.array([2e5, 0.], dtype=jnp.float32))
+    for i in range(6):
+        assert_matrix_residual(result.block(i), expected)
+
+
 def test_inverse_and_pseudoinverse_validate_before_numerical_storage_access():
     codomain = space(U1Irrep, {0: 2})
     domain = space(U1Irrep, {0: 3})
@@ -893,6 +976,28 @@ def test_direct_solves_cover_sector_families_jit_and_grad(
     assert bool(jnp.all(jnp.isfinite(gradient.storage.data)))
 
 
+@pytest.mark.parametrize("gap", [False, True])
+def test_complex_solves_match_rectangular_runs_and_partial_support(gap):
+    p = space(U1Irrep, {0: 2, 1: 2, 2: 2, 3: 2})
+    dims = {0: 3, 1: 3, 2: 1, 3: 1}
+    if gap:
+        del dims[1]
+    q = space(U1Irrep, dims)
+    operator = _invertible_tensor(hom([p], [p]), jnp.complex64)
+    rhs = _tensor(hom([p], [q]), jnp.complex64)
+    lhs = rhs.adjoint()
+    left = jax.jit(left_solve)(operator, rhs)
+    right = jax.jit(right_solve)(lhs, operator)
+    inv = jax.jit(inverse)(operator)
+    with jax.default_matmul_precision("highest"):
+        for sector, a in operator.blocks():
+            assert_matrix_residual(a @ inv.block(sector), jnp.eye(2, dtype=a.dtype))
+        for sector, b in rhs.blocks():
+            a = operator.block(sector)
+            assert_matrix_residual(a @ left.block(sector), b)
+            assert_matrix_residual(right.block(sector) @ a, lhs.block(sector))
+
+
 def test_direct_solves_cover_scalar_and_empty_spaces():
     scalar_space = hom((), (), sector_type=U1Irrep)
     operator = TensorMap(scalar_space, jnp.asarray([2.0]))
@@ -947,8 +1052,41 @@ def test_isometric_and_unitary_predicates_cover_embeddings_and_tolerances():
     assert not bool(is_unitary(embedding))
     assert bool(is_isometric(square))
     assert bool(is_unitary(square))
-    assert not bool(is_unitary(perturbed))
-    assert bool(is_unitary(perturbed, atol=3.0e-4))
+    with jax.default_matmul_precision("default"):
+        assert not bool(is_unitary(perturbed))
+        assert not bool(jax.jit(is_isometric)(perturbed))
+        assert not bool(is_isometric(perturbed, side="right"))
+        assert bool(is_unitary(perturbed, atol=3.0e-4))
+
+
+def test_integer_gram_does_not_wrap_to_identity():
+    p = ComplexSpace(2)
+    tensor = TensorMap(hom([p], [p]), jnp.array([127, 0, 0, 127], dtype=jnp.int8))
+    assert not is_unitary(tensor)
+    assert not is_isometric(tensor)
+    assert not is_isometric(tensor, side="right")
+    assert is_unitary(tensor0.identity(p, dtype=jnp.int8))
+
+
+@pytest.mark.parametrize("dtype,value", [
+    (jnp.bool_, 1), (jnp.int8, 10), (jnp.int32, 50000),
+    (jnp.float16, 256), (jnp.float32, 1e20), (jnp.float32, 1e-25),
+])
+def test_norm_preserves_scale_across_representations(dtype, value):
+    diagonal = tensor0.DiagonalTensorMap(ComplexSpace(2), jnp.array([value, value], dtype=dtype))
+    for tensor in (diagonal, diagonal.to_tensor_map()):
+        result = jax.jit(tensor0.norm)(tensor)
+        assert float(result) / value == pytest.approx(2 ** 0.5, rel=1e-3 if dtype == jnp.float16 else 1e-6)
+
+
+def test_complex_norm_curvature_at_zero_entry():
+    p = ComplexSpace(2)
+    target = hom([p], [p])
+
+    def loss(x):
+        return TensorMap(target, jnp.array([1j, x, 0., 0.])).norm()
+
+    assert jax.grad(jax.grad(loss))(0.) == pytest.approx(1.)
 
 
 def test_isometric_and_unitary_static_false_avoids_numerical_storage():
@@ -1061,6 +1199,87 @@ def test_tensormap_satisfies_matmul_contract(case):
     _assert_tensormap_matmul_contract(case)
 
 
+@pytest.mark.parametrize("spec", [U1Irrep, SU2Irrep, FermionParity])
+def test_packed_composition_matches_blockwise_jit_vmap_and_ad(spec):
+    # The same outer shape occurs on either side of a singleton with a different K.
+    widths = [3, 3] if spec == FermionParity else [3, 3, 4, 3, 3]
+    p = space(spec, {q: 2 for q in range(len(widths))})
+    k = space(spec, dict(enumerate(widths)))
+    q = space(spec, {s: 5 for s in range(len(widths))})
+    lhs, rhs = hom([p], [k]), hom([k], [q])
+    a = jnp.arange(tensor0.storage_dim(lhs), dtype=jnp.float32) + 1j
+    b = jnp.arange(tensor0.storage_dim(rhs), dtype=jnp.float32) - 2j
+
+    def compose(x, y):
+        return (TensorMap(lhs, x) @ TensorMap(rhs, y)).storage.data
+
+    def reference(x, y):
+        left, right = TensorMap(lhs, x), TensorMap(rhs, y)
+        return jnp.concatenate([
+            (block @ right.block(key)).reshape(-1) for key, block in left.blocks()
+        ])
+
+    dots = [eq for eq in jax.make_jaxpr(compose)(a, b).jaxpr.eqns
+            if eq.primitive.name == "dot_general"]
+    assert len(dots) == (1 if spec == FermionParity else 3)
+    assert_allclose(jax.jit(compose)(a, b), reference(a, b))
+    batch = jnp.stack((a, a + 2j))
+    assert_allclose(jax.vmap(compose, (0, None))(batch, b),
+                    jax.vmap(reference, (0, None))(batch, b))
+    tangents = (jnp.ones_like(a), jnp.full_like(b, 2j))
+    assert_allclose(jax.jvp(compose, (a, b), tangents)[1],
+                    jax.jvp(reference, (a, b), tangents)[1])
+    cotangent = jnp.arange(10 * len(widths), dtype=jnp.float32) + 1j
+    for actual, expected in zip(jax.vjp(compose, a, b)[1](cotangent),
+                                jax.vjp(reference, a, b)[1](cotangent), strict=True):
+        assert_allclose(actual, expected)
+
+
+def test_packed_composition_splits_on_outer_dimensions_and_promotes_dtype():
+    p = space(U1Irrep, {0: 1, 1: 1, 2: 2, 3: 2})
+    k = space(U1Irrep, {i: 3 for i in range(4)})
+    q = space(U1Irrep, {0: 2, 1: 2, 2: 2, 3: 1})
+    lhs, rhs = hom([p], [k]), hom([k], [q])
+    a = TensorMap(lhs, _int_data_for(lhs))
+    b = TensorMap(rhs, float_data_for(rhs))
+    result = jax.jit(lambda x, y: x @ y)(a, b)
+    assert result.space == hom([p], [q])
+    assert result.dtype == jnp.result_type(a.dtype, b.dtype)
+    for sector, block in result.blocks():
+        assert_allclose(block, a.block(sector) @ b.block(sector))
+
+
+def test_packed_composition_does_not_pair_unrelated_sectors_by_position():
+    # Three equally sized supports, but each pair shares different sectors.
+    p = space(U1Irrep, {0: 2, 1: 2, 2: 2})
+    k = space(U1Irrep, {0: 2, 1: 2, 3: 2})
+    q = space(U1Irrep, {0: 2, 2: 2, 3: 2})
+    a = tensor0.ones(hom([p], [k]), dtype=jnp.int32)
+    b = tensor0.ones(hom([k], [q]), dtype=jnp.float32)
+    result = jax.jit(lambda x, y: x @ y)(a, b)
+    assert result.dtype == jnp.float32
+    assert_allclose(result.block(0), jnp.full((2, 2), 2.))
+    assert_allclose(result.block(2), jnp.zeros((2, 2)))
+
+
+def test_composition_slices_only_contributing_sectors_and_zeroes_unused_gradients():
+    p = space(U1Irrep, {0: 1, 1: 1, 2: 1})
+    k = space(U1Irrep, {0: 1, 1: 1, 3: 1})
+    q = space(U1Irrep, {0: 1, 2: 1, 3: 1})
+    lhs, rhs = hom([p], [k]), hom([k], [q])
+
+    def compose(x, y):
+        return (TensorMap(lhs, x) @ TensorMap(rhs, y)).storage.data
+
+    x = jnp.array([2., 5.])
+    y = jnp.array([3., 7.])
+    graph = jax.make_jaxpr(compose)(x, y).jaxpr
+    assert sum(eq.primitive.name == "slice" for eq in graph.eqns) == 2
+    gx, gy = jax.grad(lambda a, b: compose(a, b).sum(), (0, 1))(x, y)
+    assert_allclose(gx, jnp.array([3., 0.]))
+    assert_allclose(gy, jnp.array([2., 0.]))
+
+
 def test_tensormap_matmul_zero_fills_result_sector_missing_from_middle_space():
     left_space = space(U1Irrep, {0: 2, 1: 3})
     middle_space = space(U1Irrep, {0: 5})
@@ -1078,6 +1297,33 @@ def test_tensormap_matmul_zero_fills_result_sector_missing_from_middle_space():
         result.block(1),
         jnp.zeros((3, 11), dtype=result.storage.data.dtype),
     )
+
+
+def test_composition_packs_rectangular_products_around_a_missing_sector():
+    p = space(U1Irrep, {0: 2, 1: 3, 2: 1})
+    k = space(U1Irrep, {0: 1, 2: 2})
+    q = space(U1Irrep, {0: 1, 1: 2, 2: 3})
+    lhs, rhs = hom([p], [k]), hom([k], [q])
+    left = TensorMap(lhs, float_data_for(lhs))
+    right = TensorMap(rhs, float_data_for(rhs).astype(jnp.complex64) * 1j)
+    result = jax.jit(lambda a, b: a @ b)(left, right)
+    assert result.space == hom([p], [q])
+    assert result.dtype == jnp.complex64
+    assert_allclose(result.block(0), left.block(0) @ right.block(0))
+    assert_allclose(result.block(1), jnp.zeros((3, 2), dtype=jnp.complex64))
+    assert_allclose(result.block(2), left.block(2) @ right.block(2))
+
+
+def test_composition_disjoint_outer_sectors_preserves_empty_result_dtype():
+    p = space(U1Irrep, {0: 2})
+    k = space(U1Irrep, {0: 1, 1: 2})
+    q = space(U1Irrep, {1: 3})
+    left = tensor0.ones(hom([p], [k]), dtype=jnp.int32)
+    right = tensor0.ones(hom([k], [q]), dtype=jnp.float32)
+    result = jax.jit(lambda a, b: a @ b)(left, right)
+    assert result.space == hom([p], [q])
+    assert result.storage.data.shape == (0,)
+    assert result.dtype == jnp.float32
 
 
 def test_tensormap_matmul_promotes_dtype_for_products_and_zero_blocks():

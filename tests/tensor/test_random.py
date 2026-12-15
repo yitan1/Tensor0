@@ -266,6 +266,25 @@ def test_random_isometry_preserves_product_and_fused_partitions():
         )
 
 
+def test_random_isometry_batches_adjacent_small_blocks_in_sector_order(monkeypatch):
+    codomain = space(U1Irrep, dict(enumerate((4, 4, 17, 17, 4))))
+    domain = space(U1Irrep, dict(enumerate((2, 2, 16, 16, 2))))
+    key = jax.random.key(69)
+    sample = random_normal(key, hom((codomain,), (domain,)), dtype=jnp.complex64)
+    positive_qr = constructors_module.positive_qr
+    shapes = []
+
+    def recording(block):
+        shapes.append(block.shape)
+        return positive_qr(block)
+
+    monkeypatch.setattr(constructors_module, "positive_qr", recording)
+    result = random_isometry(key, codomain, domain, dtype=jnp.complex64)
+    assert shapes == [(2, 4, 2), (17, 16), (17, 16), (4, 2)]
+    for sector, block in sample.blocks():
+        assert_allclose(result.block(sector), positive_qr(block)[0])
+
+
 def test_random_isometry_uses_positive_qr_phase_convention():
     codomain = space(U1Irrep, {0: 4, 1: 3})
     domain = space(U1Irrep, {0: 3, 1: 2})

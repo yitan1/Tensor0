@@ -1,16 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from itertools import groupby
 import math
 from typing import Any, Literal, SupportsFloat, overload
 
+import jax
 from jax import Array
+from jax.core import Tracer
 import jax.numpy as jnp
 
 from .. import _native
 from ..structure.layout import (
     _blockstructure_items,
     _find_blockstructure,
+    get_degeneracystructure,
     get_sectorstructure,
 )
 from ..structure.sector_dict import SectorDict
@@ -22,12 +26,12 @@ from ..structure.spaces import (
     is_monomorphic,
     sector_spec,
 )
-from ._blocks import pack_blocks
+from ._blocks import _matrix_runs, _pack_runs, pack_blocks
 from ._tolerances import default_pseudoinverse_rtol, nonnegative_tolerance
 from .dense import _trivial_dense_array
 from .diagonal import DiagonalTensorMap
-from .storage import _require_unbatched_storage
-from .tensor_map import TensorMap
+from .storage import _require_jax_storage_data, _require_unbatched_storage
+from .tensor_map import TensorMap, _require_tensor_map
 
 
 def diagm(
@@ -255,6 +259,10 @@ def is_diagonal(tensor: TensorMap | DiagonalTensorMap) -> Array:
     return tensor.is_diagonal()
 
 
+# Batching small linear solves saves dispatch, but can serialize larger LAPACK calls.
+_MAX_BATCHED_SOLVE_SIZE = 32 * 32
+
+
 @overload
 def inverse(tensor: TensorMap) -> TensorMap: ...
 
@@ -273,11 +281,9 @@ def inverse(
 
     result_space = _require_square_operator(tensor, "inverse")
     dtype = jnp.result_type(tensor.storage.data, 1.0)
-    blocks = (
-        (coupled, jnp.linalg.inv(jnp.asarray(block, dtype=dtype)))
-        for coupled, block in tensor.blocks()
-    )
-    return TensorMap(result_space, pack_blocks(result_space, blocks, dtype=dtype))
+    runs = _matrix_runs(tensor, max_block_size=_MAX_BATCHED_SOLVE_SIZE)
+    parts = [jnp.linalg.inv(jnp.asarray(block, dtype=dtype)) for block in runs]
+    return TensorMap(result_space, _pack_runs(parts, dtype))
 
 
 @overload
@@ -320,18 +326,18 @@ def pseudoinverse(
     )
     result_space = hom(tensor.domain, tensor.codomain)
     dtype = jnp.result_type(tensor.storage.data, 1.0)
-    real_dtype = jnp.abs(jnp.zeros((), dtype=dtype)).dtype
-    decompositions: list[tuple[tuple[int, ...], Array, Array, Array]] = []
+    real_dtype = jnp.finfo(dtype).dtype
+    decompositions: list[tuple[Array, Array, Array]] = []
     largest = jnp.asarray(0, dtype=real_dtype)
     largest_block_dim = 0
-    for coupled, block in tensor.blocks():
+    for block in _matrix_runs(tensor):
         block = jnp.asarray(block, dtype=dtype)
         u_block, singular_values, vh_block = jnp.linalg.svd(
             block,
             full_matrices=False,
         )
-        decompositions.append((coupled, u_block, singular_values, vh_block))
-        largest_block_dim = max(largest_block_dim, *block.shape)
+        decompositions.append((u_block, singular_values, vh_block))
+        largest_block_dim = max(largest_block_dim, *block.shape[-2:])
         if singular_values.size > 0:
             largest = jnp.maximum(largest, jnp.max(singular_values))
 
@@ -342,8 +348,8 @@ def pseudoinverse(
         jnp.asarray(rtol_value, dtype=real_dtype) * largest,
     )
 
-    blocks: list[tuple[tuple[int, ...], Array]] = []
-    for coupled, u_block, singular_values, vh_block in decompositions:
+    parts = []
+    for u_block, singular_values, vh_block in decompositions:
         accepted = singular_values > cutoff
         safe_values = jnp.where(
             accepted,
@@ -355,15 +361,11 @@ def pseudoinverse(
             jnp.ones_like(singular_values) / safe_values,
             jnp.zeros_like(singular_values),
         )
-        block = (
-            jnp.conj(vh_block.T) * inverse_values[None, :]
-        ) @ jnp.conj(u_block.T)
-        blocks.append((coupled, block))
+        parts.append(
+            (jnp.conj(vh_block.mT) * inverse_values[..., None, :]) @ jnp.conj(u_block.mT)
+        )
 
-    return TensorMap(
-        result_space,
-        pack_blocks(result_space, blocks, dtype=dtype),
-    )
+    return TensorMap(result_space, _pack_runs(parts, dtype))
 
 
 def left_solve(operator: TensorMap, rhs: TensorMap) -> TensorMap:
@@ -372,22 +374,11 @@ def left_solve(operator: TensorMap, rhs: TensorMap) -> TensorMap:
     _require_tensor_map(rhs, "left_solve")
     result_space = _validate_left_solve(operator, rhs)
     dtype = jnp.result_type(operator.storage.data, rhs.storage.data, 1.0)
-    operator_blocks = SectorDict(operator.blocks())
-    rhs_blocks = SectorDict(rhs.blocks())
-    blocks = (
-        (
-            coupled,
-            jnp.linalg.solve(
-                jnp.asarray(operator_blocks[coupled], dtype=dtype),
-                jnp.asarray(block, dtype=dtype),
-            ),
-        )
-        for coupled, block in rhs_blocks.items()
-    )
-    return TensorMap(
-        result_space,
-        pack_blocks(result_space, blocks, dtype=dtype),
-    )
+    parts = [
+        jnp.linalg.solve(jnp.asarray(a, dtype=dtype), jnp.asarray(b, dtype=dtype))
+        for a, b in _solve_runs(operator, rhs)
+    ]
+    return TensorMap(result_space, _pack_runs(parts, dtype))
 
 
 def right_solve(lhs: TensorMap, operator: TensorMap) -> TensorMap:
@@ -396,22 +387,38 @@ def right_solve(lhs: TensorMap, operator: TensorMap) -> TensorMap:
     _require_tensor_map(operator, "right_solve")
     result_space = _validate_right_solve(lhs, operator)
     dtype = jnp.result_type(lhs.storage.data, operator.storage.data, 1.0)
-    lhs_blocks = SectorDict(lhs.blocks())
-    operator_blocks = SectorDict(operator.blocks())
-    blocks = (
-        (
-            coupled,
-            jnp.linalg.solve(
-                jnp.asarray(operator_blocks[coupled].T, dtype=dtype),
-                jnp.asarray(block.T, dtype=dtype),
-            ).T,
-        )
-        for coupled, block in lhs_blocks.items()
-    )
-    return TensorMap(
-        result_space,
-        pack_blocks(result_space, blocks, dtype=dtype),
-    )
+    parts = [
+        jnp.linalg.solve(jnp.asarray(a.mT, dtype=dtype), jnp.asarray(b.mT, dtype=dtype)).mT
+        for a, b in _solve_runs(operator, lhs)
+    ]
+    return TensorMap(result_space, _pack_runs(parts, dtype))
+
+
+def _solve_runs(operator: TensorMap, other: TensorMap) -> Iterator[tuple[Array, Array]]:
+    if operator.blocksectors == other.blocksectors:
+        yield from _paired_matrix_runs(operator, other, max_block_size=_MAX_BATCHED_SOLVE_SIZE)
+        return
+
+    # The other operand can omit sectors of the square operator.
+    blocks = dict(operator.blocks())
+    for sector, block in other.blocks():
+        yield blocks[sector], block
+
+
+def _gram_operand(tensor: TensorMap) -> TensorMap:
+    # Gram tests use ordinary arithmetic, not modular integer products.
+    if jnp.issubdtype(tensor.dtype, jnp.inexact):
+        return tensor
+    return tensor.astype(jnp.result_type(tensor.storage.data, 1.0))
+
+
+def _gram_is_identity(left: TensorMap, right: TensorMap, atol: float, rtol: float) -> Array:
+    from .constructors import identity
+
+    # Reduced-precision products can round a small perturbation back to identity.
+    with jax.default_matmul_precision("highest"):
+        gram = left @ right
+    return allclose(gram, identity(right.domain, dtype=gram.dtype), atol=atol, rtol=rtol)
 
 
 def is_isometric(
@@ -430,19 +437,15 @@ def is_isometric(
         raise ValueError("is_isometric() side must be 'left' or 'right'")
     atol_value, rtol_value = _predicate_tolerances(atol, rtol)
 
-    from .constructors import identity
-
+    source, target = tensor.domain, tensor.codomain
+    if side == "right":
+        source, target = target, source
+    if not is_monomorphic(fuse(source), fuse(target)):
+        return jnp.asarray(False)
+    tensor = _gram_operand(tensor)
     if side == "left":
-        if not is_monomorphic(fuse(tensor.domain), fuse(tensor.codomain)):
-            return jnp.asarray(False)
-        gram = tensor.adjoint() @ tensor
-        expected = identity(tensor.domain, dtype=gram.dtype)
-    else:
-        if not is_monomorphic(fuse(tensor.codomain), fuse(tensor.domain)):
-            return jnp.asarray(False)
-        gram = tensor @ tensor.adjoint()
-        expected = identity(tensor.codomain, dtype=gram.dtype)
-    return allclose(gram, expected, atol=atol_value, rtol=rtol_value)
+        return _gram_is_identity(tensor.adjoint(), tensor, atol_value, rtol_value)
+    return _gram_is_identity(tensor, tensor.adjoint(), atol_value, rtol_value)
 
 
 def is_unitary(
@@ -460,22 +463,26 @@ def is_unitary(
     if not is_isomorphic(fuse(tensor.domain), fuse(tensor.codomain)):
         return jnp.asarray(False)
 
-    from .constructors import identity
-
+    tensor = _gram_operand(tensor)
     tensor_adjoint = tensor.adjoint()
-    right = allclose(
-        tensor_adjoint @ tensor,
-        identity(tensor.domain, dtype=tensor.dtype),
-        atol=atol_value,
-        rtol=rtol_value,
-    )
-    left = allclose(
-        tensor @ tensor_adjoint,
-        identity(tensor.codomain, dtype=tensor.dtype),
-        atol=atol_value,
-        rtol=rtol_value,
-    )
+    right = _gram_is_identity(tensor_adjoint, tensor, atol_value, rtol_value)
+    left = _gram_is_identity(tensor, tensor_adjoint, atol_value, rtol_value)
     return jnp.logical_and(left, right)
+
+
+def _is_hermitian_block(block: Array, atol: float, rtol: float) -> Array:
+    adjoint = jnp.conj(block.T)
+    # allclose promotes integers to floating point even with zero tolerances.
+    exact = (atol == 0) & (rtol == 0)
+    if isinstance(exact, Tracer):
+        return jnp.where(
+            exact,
+            jnp.array_equal(block, adjoint),
+            jnp.allclose(block, adjoint, atol=atol, rtol=rtol),
+        )
+    if exact:
+        return jnp.array_equal(block, adjoint)
+    return jnp.allclose(block, adjoint, atol=atol, rtol=rtol)
 
 
 def is_positive_definite(
@@ -502,12 +509,7 @@ def is_positive_definite(
     for _coupled, block in tensor.blocks():
         hermitian = jnp.logical_and(
             hermitian,
-            jnp.allclose(
-                block,
-                jnp.conj(block.T),
-                atol=atol_value,
-                rtol=rtol_value,
-            ),
+            _is_hermitian_block(block, atol_value, rtol_value),
         )
         if block.shape[0] > 0:
             eigenvalue_blocks.append(
@@ -545,24 +547,56 @@ def _compose(left: TensorMap, right: TensorMap) -> TensorMap:
     if sector_spec(left.space) == _native.Trivial:
         return _trivial_compose_validated(left, right, result_space, dtype)
 
-    left_blocks = SectorDict(left.blocks())
-    right_blocks = SectorDict(right.blocks())
-    result_blocks: list[tuple[tuple[int, ...], Array]] = []
+    sectors = get_sectorstructure(result_space).blocksectors
+    # Positional pairing requires identical ordered supports, not just equal counts.
+    if sectors and sectors == left.blocksectors == right.blocksectors:
+        pieces = [(a @ b).reshape(-1) for a, b in _paired_matrix_runs(left, right)]
+        return TensorMap(result_space, jnp.concatenate(pieces, dtype=dtype))
 
-    for coupled in get_sectorstructure(result_space).blocksectors:
-        left_block = left_blocks.get(coupled)
-        right_block = right_blocks.get(coupled)
-        if left_block is not None and right_block is not None:
-            result_blocks.append((coupled, left_block @ right_block))
+    # Match metadata before slicing so unused sectors never enter the JAX graph.
+    left_blocks = dict(_blockstructure_items(left.space))
+    right_blocks = dict(_blockstructure_items(right.space))
+    x = _require_jax_storage_data(left.storage.data, "compose()")
+    y = _require_jax_storage_data(right.storage.data, "compose()")
+    # The result layout already gives the packing order and missing block sizes.
+    pieces = []
+    for coupled, block in _blockstructure_items(result_space):
+        a = left_blocks.get(coupled)
+        b = right_blocks.get(coupled)
+        if a is None or b is None:
+            pieces.append(jnp.zeros((block.stop - block.start,), dtype=dtype))
+            continue
+        lhs = x[a.start : a.stop].reshape((a.row_dim, a.col_dim))
+        rhs = y[b.start : b.stop].reshape((b.row_dim, b.col_dim))
+        pieces.append((lhs @ rhs).reshape(-1))
 
-    return TensorMap(
-        result_space,
-        pack_blocks(
-            result_space,
-            SectorDict(result_blocks),
-            dtype=dtype,
-        ),
-    )
+    data = jnp.concatenate(pieces, dtype=dtype) if pieces else jnp.zeros((0,), dtype=dtype)
+    return TensorMap(result_space, data)
+
+
+def _paired_matrix_runs(
+    left: TensorMap, right: TensorMap, *, max_block_size: int | None = None,
+) -> Iterator[tuple[Array, Array]]:
+    """Batch adjacent pairs with the same shapes on identical ordered supports."""
+    lhs = get_degeneracystructure(left.space).blockstructure
+    rhs = get_degeneracystructure(right.space).blockstructure
+    x = _require_jax_storage_data(left.storage.data, "blocks()")
+    y = _require_jax_storage_data(right.storage.data, "blocks()")
+    pairs = zip(lhs, rhs, strict=True)
+    for (m, k, p, n), group in groupby(
+        pairs, key=lambda ab: (ab[0].row_dim, ab[0].col_dim, ab[1].row_dim, ab[1].col_dim),
+    ):
+        if max_block_size is not None and max(m * k, p * n) > max_block_size:
+            for a, b in group:
+                yield x[a.start : a.stop].reshape(m, k), y[b.start : b.stop].reshape(p, n)
+            continue
+        run = list(group)
+        batch = (len(run),) if len(run) > 1 else ()
+        (a0, b0), (a1, b1) = run[0], run[-1]
+        yield (
+            x[a0.start : a1.stop].reshape((*batch, m, k)),
+            y[b0.start : b1.stop].reshape((*batch, p, n)),
+        )
 
 
 def _trivial_compose_validated(
@@ -677,12 +711,6 @@ def _predicate_tolerances(atol: float, rtol: float) -> tuple[float, float]:
         nonnegative_tolerance(atol, "atol"),
         nonnegative_tolerance(rtol, "rtol"),
     )
-
-
-def _require_tensor_map(tensor: object, function_name: str) -> None:
-    if not isinstance(tensor, TensorMap):
-        raise TypeError(f"{function_name}() requires a TensorMap")
-    _require_unbatched_storage(tensor.storage.data, function_name)
 
 
 def _require_tensor_like(tensor: object, function_name: str) -> None:

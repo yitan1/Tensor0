@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import jax
 from jax import Array
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tensor0 import (
@@ -23,6 +24,7 @@ from tensor0 import (
     hom,
     infimum,
     is_hermitian,
+    is_positive_definite,
     left_orth,
     lq_compact,
     notrunc,
@@ -34,6 +36,7 @@ from tensor0 import (
     svd_full,
     svd_trunc,
     svd_vals,
+    to_dense,
     truncerror,
     truncrank,
     truncspace,
@@ -45,10 +48,45 @@ from tensor0.structure import get_blockstructure, get_degeneracystructure
 from tensor0.tensor.constructors import identity
 from tests.cases import (
     assert_allclose,
-    assert_tensormap_blocks_allclose,
     factorization_cases,
     float_data_for,
 )
+from tests.numerics import assert_matrix_residual
+
+
+@pytest.fixture(autouse=True)
+def storage_precision_products():
+    # Check the factors at storage precision, not reduced-precision matmul.
+    with jax.default_matmul_precision("highest"):
+        yield
+
+
+def _assert_residual(actual: TensorMap, expected: TensorMap) -> None:
+    assert actual.space == expected.space
+    # A small sector must not disappear behind a larger one. Per-sector
+    # bounds also bound the quantum-dimension weighted aggregate residual.
+    for sector, block in expected.blocks():
+        try:
+            assert_matrix_residual(actual.block(sector), block)
+        except AssertionError as error:
+            raise AssertionError(f"sector {sector}: {error}") from error
+
+
+def _assert_svd(tensor, u, s, vh):
+    _assert_residual(u @ s @ vh, tensor)
+    _assert_residual(u.adjoint() @ u, identity(u.domain, dtype=u.dtype))
+    _assert_residual(vh @ vh.adjoint(), identity(vh.codomain, dtype=vh.dtype))
+    for _, block in s.blocks():
+        matrix = np.asarray(block)
+        assert np.isreal(matrix).all()
+        values = np.real(matrix.diagonal())
+        assert np.all(values >= 0) and np.all(values[:-1] >= values[1:])
+        assert np.count_nonzero(matrix) == np.count_nonzero(values)
+
+
+def _assert_eigenpairs(tensor, diagonal, vectors):
+    _assert_residual(tensor @ vectors, vectors @ diagonal)
+    _assert_residual(vectors.adjoint() @ vectors, identity(diagonal.index_space, dtype=vectors.dtype))
 
 
 @dataclass(frozen=True)
@@ -192,7 +230,6 @@ def test_svd_compact_reconstructs_factorization_cases(case):
     tensor = TensorMap(case.space, float_data_for(case.space))
 
     u, s, vh = svd_compact(tensor)
-    reconstructed = u @ s @ vh
     expected_bond = _svd_infimum_bond_for(tensor)
 
     assert s.index_space == expected_bond
@@ -200,7 +237,7 @@ def test_svd_compact_reconstructs_factorization_cases(case):
     assert s.codomain.spaces == (expected_bond,)
     assert u.space == hom(tensor.space.codomain, (expected_bond,))
     assert vh.space == hom((expected_bond,), tensor.space.domain)
-    assert_tensormap_blocks_allclose(reconstructed, tensor)
+    _assert_svd(tensor, u, s, vh)
 
 
 @pytest.mark.parametrize("case", factorization_cases(), ids=lambda case: case.name)
@@ -223,6 +260,45 @@ def test_rank_and_cond_use_blockwise_singular_values():
     assert int(rank(tensor)) == 4
     assert int(rank(tensor, atol=4.5)) == 3
     assert_allclose(cond(tensor), jnp.asarray(5.0 / 4.0, dtype=jnp.float32))
+
+
+@pytest.mark.parametrize("rows, cols, data, ratio", [
+    ({0: 1, 1: 1}, {0: 1, 2: 1}, [3.0], 1.0),
+    ({0: 2, 1: 1}, {0: 1, 1: 2}, [3.0, 0.0, 2.0, 0.0], 1.5),
+])
+def test_cond_uses_compact_spectra_without_structural_zeros(rows, cols, data, ratio):
+    h = hom([space(U1Irrep, rows)], [space(U1Irrep, cols)])
+    tensor = TensorMap(h, jnp.array(data))
+    dense = np.asarray(to_dense(tensor))
+    assert np.linalg.matrix_rank(dense) < min(dense.shape)
+    expected = jnp.asarray(ratio, dtype=tensor.dtype)
+    assert_allclose(cond(tensor), expected)
+    assert_allclose(jax.jit(lambda x: cond(x, p=None))(tensor), expected)
+
+
+@pytest.mark.parametrize("sectors, data", [({}, []), ({0: 1, 1: 1}, [3.0, 0.0])])
+def test_cond_is_infinite_for_empty_spectrum_or_zero_minimum(sectors, data):
+    p = space(U1Irrep, sectors)
+    tensor = TensorMap(hom([p], [p]), jnp.array(data, dtype=jnp.float32))
+    assert bool(jnp.isposinf(cond(tensor)))
+    assert bool(jnp.isposinf(jax.jit(cond)(tensor)))
+
+
+def test_cond_does_not_apply_the_numerical_rank_cutoff():
+    p = space(U1Irrep, {0: 1, 1: 1})
+    tensor = TensorMap(hom([p], [p]), jnp.array([1.0, 2.0**-26], dtype=jnp.float32))
+    assert int(rank(tensor)) == 1
+    assert_allclose(cond(tensor), jnp.asarray(2.0**26, dtype=jnp.float32))
+
+
+def test_weighted_rank_requires_a_representable_accumulator():
+    p = space(SU2Irrep, {2**30 - 1: 2})
+    tensor = TensorMap(hom([p], [p]), jnp.eye(2, dtype=jnp.float32).ravel())
+    for compute in (rank, jax.jit(rank)):
+        with jax.enable_x64(False), pytest.raises(OverflowError, match="x64"):
+            compute(tensor)
+        with jax.enable_x64():
+            assert int(compute(tensor)) == 2**31
 
 
 def test_rank_and_cond_handle_zero_and_invalid_inputs():
@@ -249,14 +325,145 @@ def test_svd_full_uses_fused_spaces_and_reconstructs(case):
     fused_domain = _native.fuse(tensor.space.domain)
 
     u, s, vh = svd_full(tensor)
-    reconstructed = u @ s @ vh
 
     assert isinstance(s, TensorMap)
     assert not isinstance(s, DiagonalTensorMap)
     assert u.space == hom(tensor.space.codomain, (fused_codomain,))
     assert s.space == hom((fused_codomain,), (fused_domain,))
     assert vh.space == hom((fused_domain,), tensor.space.domain)
-    assert_tensormap_blocks_allclose(reconstructed, tensor)
+    _assert_svd(tensor, u, s, vh)
+
+
+@pytest.mark.parametrize("scale", [1e160, 1e-180])
+def test_truncation_error_is_scale_invariant(scale):
+    with jax.enable_x64():
+        p = space(U1Irrep, {0: 2})
+        x = TensorMap(hom([p], [p]), jnp.array([scale, 0., 0., scale / 2]))
+        for strategy in (truncerror(rtol=0.1), truncerror(atol=scale / 10)):
+            _, s, _, error = svd_trunc(x, trunc=strategy)
+            assert s.storage.data.size == 2 and error == 0
+        _, _, _, error = svd_trunc(x, trunc=truncrank(1))
+        assert float(error) / scale == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("name", ["atol", "rtol"])
+def test_nan_rank_and_truncation_tolerances_are_rejected(name):
+    for operation in (trunctol, truncerror):
+        with pytest.raises(ValueError, match=name):
+            if name == "atol":
+                operation(atol=float("nan"))
+            else:
+                operation(rtol=float("nan"))
+    with pytest.raises(ValueError, match=name):
+        rank(_known_u1_truncation_tensor(), **{name: float("nan")})
+
+
+@pytest.mark.parametrize("decompose", [svd_trunc, eigh_trunc])
+def test_relative_truncation_with_unrepresentable_full_norm(decompose):
+    with jax.enable_x64():
+        p = space(U1Irrep, {0: 1, 1: 1})
+        x = TensorMap(hom([p], [p]), jnp.array([1.3e308, 1.3e308]))
+        for strategy in (trunctol(rtol=0.1), truncerror(rtol=0.1)):
+            result = decompose(x, trunc=strategy)
+            spectrum = result[1] if decompose is svd_trunc else result[0]
+            assert spectrum.storage.data.size == 2
+
+
+@pytest.mark.parametrize("decompose", [svd_trunc, eigh_trunc])
+def test_truncation_includes_exact_threshold_and_full_error_budget(decompose):
+    p = space(U1Irrep, {0: 1, 1: 1, 2: 1})
+    h = hom([p], [p])
+    index = 1 if decompose is svd_trunc else 0
+    x = TensorMap(h, jnp.array([25., 7., 6.]))
+    spectrum = decompose(x, trunc=trunctol(atol=7, rtol=1e-8))[index]
+    np.testing.assert_array_equal(spectrum.storage.data, [25., 7.])
+    x = TensorMap(h, jnp.ones(3))
+    spectrum = decompose(x, trunc=truncerror(rtol=1))[index]
+    assert spectrum.storage.data.size == 0
+
+
+def test_absolute_truncation_does_not_round_each_partial_error_to_one_subnormal():
+    with jax.enable_x64():
+        smallest = float.fromhex("0x1p-1074")
+        p = space(U1Irrep, {0: 1, 1: 1, 2: 1})
+        x = TensorMap(hom([p], [p]), jnp.array([smallest] * 3))
+        spectrum, _ = eigh_trunc(x, trunc=truncerror(atol=smallest))
+        assert spectrum.storage.data.size == 2
+
+
+@pytest.mark.parametrize("decompose", [svd_trunc, eigh_trunc])
+def test_dynamic_truncation_reads_one_packed_spectrum(monkeypatch, decompose):
+    x = _known_su2_truncation_tensor()
+    reads = []
+    device_get = jax.device_get
+
+    def record_read(array):
+        reads.append(array.shape)
+        return device_get(array)
+
+    monkeypatch.setattr(jax, "device_get", record_read)
+    decompose(x, trunc=notrunc())
+    assert not reads
+    decompose(x, trunc=truncrank(3) & truncerror(atol=4.5))
+    assert reads == [(2,)]
+
+
+@pytest.mark.parametrize("decompose", [svd_trunc, eigh_trunc])
+def test_contiguous_truncation_avoids_index_gathers(monkeypatch, decompose):
+    factor = space(U1Irrep, {0: 4})
+    x = TensorMap(hom((factor,), (factor,)), jnp.diag(jnp.arange(1., 5.)).reshape(-1))
+
+    def reject_gather(*args, **kwargs):
+        raise AssertionError("contiguous truncation should not gather indices")
+
+    monkeypatch.setattr(jnp, "take", reject_gather)
+    for limit in (2, 4):
+        result = decompose(x, trunc=truncrank(limit))
+        spectrum = result[1] if decompose is svd_trunc else result[0]
+        expected = jnp.arange(5. - limit, 5.)
+        assert_allclose(spectrum.storage.data, expected[::-1] if decompose is svd_trunc else expected)
+
+
+def test_noncontiguous_truncation_drops_sectors_and_preserves_factor_order():
+    factor = space(U1Irrep, {0: 1, 1: 3})
+    target = hom((factor,), (factor,))
+    x = from_blocks(target, {0: jnp.array([[5.]]), 1: jnp.diag(jnp.array([9., 5., 1.]))})
+    strategy = trunctol(atol=3., by=lambda value: abs(value - 5.))
+    expected = jnp.diag(jnp.array([9., 0., 1.]))
+
+    u, s, vh, error = svd_trunc(x, trunc=strategy)
+    assert s.index_space.sectors == (((1,), 2),)
+    assert_allclose(s.storage.data, jnp.array([9., 1.]))
+    assert_matrix_residual((u @ s @ vh).block(1), expected)
+    assert_allclose(error, jnp.sqrt(50.))
+
+    diagonal, vectors = eigh_trunc(x, trunc=strategy)
+    assert diagonal.index_space == s.index_space
+    assert_allclose(diagonal.storage.data, jnp.array([1., 9.]))
+    assert_matrix_residual((vectors @ diagonal @ vectors.adjoint()).block(1), expected)
+
+
+def test_svd_trunc_selects_directly_from_matrix_results(monkeypatch):
+    x = _known_u1_truncation_tensor()
+
+    def reject_unpack(*args, **kwargs):
+        raise AssertionError("truncation should not unpack the compact factors")
+
+    monkeypatch.setattr(TensorMap, "block", reject_unpack)
+    monkeypatch.setattr(SectorVector, "block", reject_unpack)
+    u, s, vh, error = svd_trunc(x, trunc=truncrank(2))
+    assert_allclose(s.storage.data, jnp.array([5., 4.], dtype=x.dtype))
+    assert_allclose(error, jnp.sqrt(jnp.array(10., dtype=x.dtype)))
+    assert u.storage.data.size == 6 and vh.storage.data.size == 5
+
+
+def test_svd_full_rank_selection_preserves_requested_order():
+    x = _known_u1_truncation_tensor()
+    u, s, vh, error = svd_trunc(x, trunc=truncrank(4, rev=False))
+    assert_allclose(s.diag().block(0), jnp.array([1., 5.]))
+    assert_allclose(s.diag().block(1), jnp.array([3., 4.]))
+    _assert_residual(u @ s @ vh, x)
+    assert float(error) == 0.0
 
 
 def test_svd_trunc_notrunc_matches_compact():
@@ -265,13 +472,12 @@ def test_svd_trunc_notrunc_matches_compact():
 
     compact_u, compact_s, compact_vh = svd_compact(tensor)
     u, s, vh, err = svd_trunc(tensor, trunc=notrunc())
-    reconstructed = u @ s @ vh
 
     assert s.index_space == compact_s.index_space
     assert u.space == compact_u.space
     assert vh.space == compact_vh.space
     assert float(err) == pytest.approx(0.0)
-    assert_tensormap_blocks_allclose(reconstructed, tensor)
+    _assert_svd(tensor, u, s, vh)
 
 
 @pytest.mark.parametrize("case", _u1_truncation_cases(), ids=lambda case: case.name)
@@ -373,12 +579,11 @@ def test_svd_compact_complex_input_has_real_singular_values_and_reconstructs():
     tensor = TensorMap(h, data)
 
     u, s, vh = svd_compact(tensor)
-    reconstructed = u @ s @ vh
 
     assert not jnp.issubdtype(s.storage.data.dtype, jnp.complexfloating)
     assert u.storage.data.dtype == data.dtype
     assert vh.storage.data.dtype == data.dtype
-    assert_tensormap_blocks_allclose(reconstructed, tensor)
+    _assert_svd(tensor, u, s, vh)
 
 
 def test_svd_compact_jit_returns_diagonal_tensormap_output():
@@ -387,15 +592,14 @@ def test_svd_compact_jit_returns_diagonal_tensormap_output():
     jitted = jax.jit(svd_compact)
 
     actual_u, actual_s, actual_vh = jitted(tensor)
-    expected_u, expected_s, expected_vh = svd_compact(tensor)
+    _, expected_s, _ = svd_compact(tensor)
 
     assert isinstance(actual_u, TensorMap)
     assert isinstance(actual_s, DiagonalTensorMap)
     assert isinstance(actual_vh, TensorMap)
     assert actual_s.index_space == expected_s.index_space
-    assert_allclose(actual_u.storage.data, expected_u.storage.data)
     assert_allclose(actual_s.storage.data, expected_s.storage.data)
-    assert_allclose(actual_vh.storage.data, expected_vh.storage.data)
+    _assert_svd(tensor, actual_u, actual_s, actual_vh)
 
 
 def _assert_tensors_allclose(left: TensorMap, right: TensorMap) -> None:
@@ -409,30 +613,32 @@ def _assert_positive_diagonal(block: Array) -> None:
     assert bool(jnp.all(jnp.real(diagonal) >= 0))
 
 
-def _assert_qr_contract(tensor: TensorMap) -> tuple[TensorMap, TensorMap]:
-    q, r = qr_compact(tensor)
+def _assert_qr_contract(tensor: TensorMap, decompose=qr_compact) -> tuple[TensorMap, TensorMap]:
+    q, r = decompose(tensor)
     bond = infimum(fuse(tensor.codomain), fuse(tensor.domain))
 
     assert q.domain.spaces == (bond,)
     assert r.codomain.spaces == (bond,)
     assert not bond.is_dual
-    _assert_tensors_allclose(q @ r, tensor)
-    _assert_tensors_allclose(q.adjoint() @ q, identity(bond, dtype=tensor.dtype))
+    _assert_residual(q @ r, tensor)
+    _assert_residual(q.adjoint() @ q, identity(bond, dtype=tensor.dtype))
     for _coupled, block in r.blocks():
+        np.testing.assert_array_equal(block, jnp.triu(block))
         _assert_positive_diagonal(block)
     return q, r
 
 
-def _assert_lq_contract(tensor: TensorMap) -> tuple[TensorMap, TensorMap]:
-    l, q = lq_compact(tensor)
+def _assert_lq_contract(tensor: TensorMap, decompose=lq_compact) -> tuple[TensorMap, TensorMap]:
+    l, q = decompose(tensor)
     bond = infimum(fuse(tensor.codomain), fuse(tensor.domain))
 
     assert l.domain.spaces == (bond,)
     assert q.codomain.spaces == (bond,)
     assert not bond.is_dual
-    _assert_tensors_allclose(l @ q, tensor)
-    _assert_tensors_allclose(q @ q.adjoint(), identity(bond, dtype=tensor.dtype))
+    _assert_residual(l @ q, tensor)
+    _assert_residual(q @ q.adjoint(), identity(bond, dtype=tensor.dtype))
     for _coupled, block in l.blocks():
+        np.testing.assert_array_equal(block, jnp.tril(block))
         _assert_positive_diagonal(block)
     return l, q
 
@@ -444,6 +650,44 @@ def test_compact_qr_lq_reconstruct_and_orthogonalize_supported_cases(case):
 
     _assert_qr_contract(tensor)
     _assert_lq_contract(tensor)
+
+
+def test_compact_qr_lq_preserve_mixed_rectangular_runs():
+    rows = space(U1Irrep, {-2: 3, -1: 3, 0: 1, 1: 2, 2: 2, 3: 4})
+    cols = space(U1Irrep, {-2: 2, -1: 2, 0: 1, 1: 3, 2: 3})
+    target = hom((rows,), (cols,))
+    data = float_data_for(target)
+    tensor = TensorMap(target, jnp.sin(data) + 1j * jnp.cos(2 * data))
+    _assert_qr_contract(tensor)
+    _assert_lq_contract(tensor)
+
+
+@pytest.mark.parametrize("decompose", [qr_compact, lq_compact])
+def test_grouped_orthogonal_factor_gradient(decompose):
+    factor = space(U1Irrep, {-1: 2, 0: 2, 1: 2})
+    target = hom((factor,), (factor,))
+    data = jnp.asarray([2, 1, 1, 3, 1, 2, 3, 1, 3, 1, 2, 2], dtype=jnp.float32)
+
+    def loss(x):
+        left, right = decompose(TensorMap(target, x))
+        triangular = right if decompose is qr_compact else left
+        return jnp.sum(triangular.storage.data ** 2)
+
+    assert_allclose(jax.jit(jax.grad(loss))(data), 2 * data)
+
+
+def test_compact_qr_vmap_preserves_small_and_large_runs():
+    factor = space(U1Irrep, {0: 2, 1: 2, 2: 17, 3: 17})
+    target = hom((factor,), (factor,))
+    data = jnp.concatenate([jnp.eye(n).reshape(-1) * (i + 1)
+                            for i, n in enumerate((2, 2, 17, 17))])
+
+    def reconstruct(x):
+        q, r = qr_compact(TensorMap(target, x))
+        return (q @ r).storage.data
+
+    batch = jnp.stack([data, -data])
+    assert_allclose(jax.jit(jax.vmap(reconstruct))(batch), batch)
 
 
 def test_left_and_right_orth_default_to_compact_conventions():
@@ -526,20 +770,13 @@ def test_rank_deficient_blocks_keep_structural_compact_shapes_under_jit():
     )
     tensor = from_blocks(target, {0: block})
 
-    eager_q, eager_r = _assert_qr_contract(tensor)
-    jitted_q, jitted_r = jax.jit(qr_compact)(tensor)
-    _assert_tensors_allclose(jitted_q, eager_q)
-    _assert_tensors_allclose(jitted_r, eager_r)
-    assert eager_q.block(0).shape == (3, 2)
-    assert eager_r.block(0).shape == (2, 2)
-
-    adjoint = tensor.adjoint()
-    eager_l, eager_q = _assert_lq_contract(adjoint)
-    jitted_l, jitted_q = jax.jit(lq_compact)(adjoint)
-    _assert_tensors_allclose(jitted_l, eager_l)
-    _assert_tensors_allclose(jitted_q, eager_q)
-    assert eager_l.block(0).shape == (2, 2)
-    assert eager_q.block(0).shape == (2, 3)
+    for qr, lq in ((qr_compact, lq_compact), (jax.jit(qr_compact), jax.jit(lq_compact))):
+        q, r = _assert_qr_contract(tensor, qr)
+        assert q.block(0).shape == (3, 2)
+        assert r.block(0).shape == (2, 2)
+        l, q = _assert_lq_contract(tensor.adjoint(), lq)
+        assert l.block(0).shape == (2, 2)
+        assert q.block(0).shape == (2, 3)
 
 
 def test_zero_block_uses_neutral_phase_and_keeps_static_shapes_under_jit():
@@ -584,7 +821,7 @@ def test_empty_compact_factorizations_preserve_zero_storage_and_reconstruct(dtyp
     lq_target = hom((zero,), (factor,))
     qr_tensor = TensorMap(qr_target, jnp.zeros((0,), dtype=dtype))
     lq_tensor = TensorMap(lq_target, jnp.zeros((0,), dtype=dtype))
-    expected_dtype = jnp.result_type(qr_tensor.storage.data, 0.0)
+    expected_dtype = jnp.linalg.qr(jnp.eye(1, dtype=dtype))[0].dtype
 
     q, r = jax.jit(qr_compact)(qr_tensor)
     l, right_q = jax.jit(lq_compact)(lq_tensor)
@@ -599,6 +836,18 @@ def test_empty_compact_factorizations_preserve_zero_storage_and_reconstruct(dtyp
         right_q @ right_q.adjoint(),
         identity(zero, dtype=expected_dtype),
     )
+
+
+@pytest.mark.parametrize("dtype", [jnp.bool_, jnp.int32, jnp.int64, jnp.complex64])
+def test_empty_factorization_dtypes_match_nonempty_with_x64(dtype):
+    with jax.enable_x64():
+        empty, unit = zero_space(U1Irrep), space(U1Irrep, {0: 1})
+        x = TensorMap(hom([empty], [empty]), jnp.zeros(0, dtype=dtype))
+        y = TensorMap(hom([unit], [unit]), jnp.ones(1, dtype=dtype))
+        for op in (qr_compact, lq_compact, eigh_full, eigh_vals, svd_compact, cond):
+            assert [a.dtype for a in jax.tree.leaves(op(x))] == [
+                a.dtype for a in jax.tree.leaves(op(y))
+            ]
 
 
 def test_scalar_compact_factorizations_use_the_unit_connecting_sector():
@@ -683,6 +932,30 @@ def _hermitian_tensor(target: HomSpace, dtype: jnp.dtype) -> TensorMap:
     return from_blocks(target, blocks, dtype=dtype)
 
 
+def test_eigh_mixed_runs_preserve_dual_sector_order_under_jit():
+    factor = space(U1Irrep, {-2: 2, -1: 2, 0: 1, 1: 3, 2: 3}).dual()
+    tensor = _hermitian_tensor(hom((factor,), (factor,)), jnp.complex64)
+    diagonal, vectors = jax.jit(eigh_full)(tensor)
+    values = jax.jit(eigh_vals)(tensor)
+    for sector, block in tensor.blocks():
+        assert_allclose(values.block(sector), jnp.linalg.eigvalsh(block))
+    assert_allclose(values.storage.data, diagonal.storage.data)
+    _assert_eigenpairs(tensor, diagonal, vectors)
+
+
+def test_eigh_trunc_keeps_different_columns_within_one_batch():
+    factor = space(U1Irrep, {0: 3, 1: 3, 2: 3, 3: 3})
+    spectra = {0: [-6., 1., 5.], 1: [-2., 0., 1.], 2: [-1., 2., 7.], 3: [-8., 4., 9.]}
+    tensor = from_blocks(
+        hom((factor,), (factor,)),
+        {sector: jnp.diag(jnp.array(values)) for sector, values in spectra.items()},
+    )
+    diagonal, vectors = eigh_trunc(tensor, trunc=trunctol(atol=3.))
+    assert diagonal.index_space.sectors == (((0,), 2), ((2,), 1), ((3,), 3))
+    assert_allclose(diagonal.storage.data, jnp.array([-6., 5., 7., -8., 4., 9.]))
+    _assert_eigenpairs(tensor, diagonal, vectors)
+
+
 def _known_signed_eigh_tensor() -> TensorMap:
     factor = space(U1Irrep, {0: 3, 1: 2})
     target = hom((factor,), (factor,))
@@ -718,21 +991,17 @@ def test_eigh_outputs_match_blockwise_jax_and_reconstruct(case, dtype):
     assert bool(is_hermitian(tensor))
 
     for coupled, block in tensor.blocks():
-        expected_values, expected_vectors = jnp.linalg.eigh(
+        expected_values = jnp.linalg.eigvalsh(
             block,
             UPLO="L",
             symmetrize_input=False,
         )
         assert_allclose(values.block(coupled), expected_values)
         assert_allclose(diagonal.diag().block(coupled), expected_values)
-        assert_allclose(vectors.block(coupled), expected_vectors)
         assert bool(jnp.all(values.block(coupled)[:-1] <= values.block(coupled)[1:]))
 
-    _assert_tensors_allclose(vectors @ diagonal @ vectors.adjoint(), tensor)
-    _assert_tensors_allclose(
-        vectors.adjoint() @ vectors,
-        identity(bond, dtype=tensor.dtype),
-    )
+    _assert_residual(vectors @ diagonal @ vectors.adjoint(), tensor)
+    _assert_eigenpairs(tensor, diagonal, vectors)
 
 
 @pytest.mark.parametrize(
@@ -807,7 +1076,7 @@ def test_eigh_trunc_selects_signed_magnitudes_without_reordering(
         assert_allclose(actual, jnp.asarray(expected, dtype=jnp.float32))
         assert bool(jnp.all(actual[:-1] <= actual[1:]))
 
-    _assert_tensors_allclose(tensor @ vectors, vectors @ diagonal)
+    _assert_eigenpairs(tensor, diagonal, vectors)
 
 
 @pytest.mark.parametrize("case", _hermitian_cases(), ids=lambda case: case.name)
@@ -830,7 +1099,7 @@ def test_eigh_trunc_matches_blockwise_jax_across_sector_families(case, dtype):
             assert_allclose(diagonal.diag().block(coupled), retained)
 
     assert diagonal.index_space.sectors == tuple(expected_sectors)
-    _assert_tensors_allclose(tensor @ vectors, vectors @ diagonal)
+    _assert_eigenpairs(tensor, diagonal, vectors)
 
 
 @pytest.mark.parametrize(
@@ -860,7 +1129,7 @@ def test_eigh_trunc_rank_uses_quantum_dimensions(
         diagonal.diag().block(expected_sector),
         jnp.asarray([expected_value], dtype=jnp.float32),
     )
-    _assert_tensors_allclose(tensor @ vectors, vectors @ diagonal)
+    _assert_eigenpairs(tensor, diagonal, vectors)
 
 
 def test_eigh_trunc_notrunc_is_jittable_and_differentiable():
@@ -915,17 +1184,24 @@ def test_zero_and_degenerate_spectra_are_stable_under_jit(scale):
 
     assert_allclose(jitted_values.storage.data, eager_values.storage.data)
     assert_allclose(jitted_diagonal.storage.data, eager_diagonal.storage.data)
-    assert_allclose(jitted_vectors.storage.data, eager_vectors.storage.data)
-    _assert_tensors_allclose(
-        jitted_vectors @ jitted_diagonal @ jitted_vectors.adjoint(),
-        tensor,
-    )
-    assert truncated_diagonal.index_space.sectors == (((0,), 2),)
-    _assert_tensors_allclose(
-        tensor @ truncated_vectors,
-        truncated_vectors @ truncated_diagonal,
-    )
+    for diagonal, vectors in ((eager_diagonal, eager_vectors), (jitted_diagonal, jitted_vectors)):
+        _assert_eigenpairs(tensor, diagonal, vectors)
+        _assert_residual(vectors @ diagonal @ vectors.adjoint(), tensor)
+    # The solver can round a repeated eigenvalue differently for each block size.
+    assert truncated_diagonal.storage.data.shape == (2,)
+    assert_allclose(truncated_diagonal.storage.data, jnp.full((2,), scale))
+    _assert_eigenpairs(tensor, truncated_diagonal, truncated_vectors)
     assert bool(jax.jit(is_hermitian)(tensor))
+
+
+def test_rank_selection_breaks_exact_ties_in_storage_order():
+    from tensor0.factorizations.truncation import _entries, _find_truncated_indices
+
+    bond = space(U1Irrep, {0: 3, 1: 2})
+    values = SectorVector(bond, jnp.full((5,), 3.0))
+    assert _find_truncated_indices(values, truncrank(2), _entries(values)) == {
+        (0,): (0, 1), (1,): (),
+    }
 
 
 @pytest.mark.parametrize("dtype", [jnp.complex64, jnp.int32])
@@ -933,7 +1209,7 @@ def test_typed_zero_space_has_empty_outputs_and_is_hermitian_under_jit(dtype):
     factor = zero_space(U1Irrep)
     target = hom((factor,), (factor,))
     tensor = TensorMap(target, jnp.zeros((0,), dtype=dtype))
-    vector_dtype = jnp.result_type(tensor.storage.data, 0.0)
+    vector_dtype = jnp.linalg.eigh(jnp.eye(1, dtype=dtype))[1].dtype
     value_dtype = jnp.real(jnp.zeros((), dtype=vector_dtype)).dtype
 
     values = jax.jit(eigh_vals)(tensor)
@@ -973,8 +1249,8 @@ def test_integer_eigh_outputs_follow_jax_inexact_promotion():
     assert diagonal.storage.data.dtype == expected_values.dtype
     assert vectors.dtype == expected_vectors.dtype
     assert_allclose(values.block(0), expected_values)
-    assert_allclose(vectors.block(0), expected_vectors)
-    _assert_tensors_allclose(vectors @ diagonal @ vectors.adjoint(), tensor)
+    _assert_eigenpairs(tensor, diagonal, vectors)
+    _assert_residual(vectors @ diagonal @ vectors.adjoint(), tensor)
 
 
 def test_scalar_eigh_uses_unit_connecting_sector_and_real_values():
@@ -997,6 +1273,21 @@ def test_scalar_eigh_uses_unit_connecting_sector_and_real_values():
         truncated_vectors @ truncated_diagonal @ truncated_vectors.adjoint(),
         tensor,
     )
+
+
+@pytest.mark.parametrize("predicate", [is_hermitian, is_positive_definite])
+def test_exact_hermitian_predicates_preserve_integer_precision(predicate):
+    p = space(U1Irrep, {0: 2})
+    data = jnp.array([2**25, 2**24, 2**24 + 1, 2**25], dtype=jnp.int32)
+    tensor = TensorMap(hom([p], [p]), data)
+    assert not bool(predicate(tensor))
+    assert not bool(jax.jit(predicate)(tensor))
+    if predicate is is_hermitian:
+        check = jax.jit(is_hermitian)
+        assert not bool(check(tensor, atol=0.0))
+        assert bool(check(tensor, atol=1.0))
+    with pytest.raises(ValueError, match="atol"):
+        predicate(tensor, atol=-1)
 
 
 def test_is_hermitian_has_exact_defaults_and_explicit_tolerances():
@@ -1023,7 +1314,7 @@ def test_eigh_uses_jax_lower_triangle_without_symmetrizing_or_raising():
     block = jnp.asarray([[1.0, 10.0], [2.0, 4.0]], dtype=jnp.float32)
     tensor = from_blocks(target, {0: block})
 
-    expected_values, expected_vectors = jnp.linalg.eigh(
+    expected_values = jnp.linalg.eigvalsh(
         block,
         UPLO="L",
         symmetrize_input=False,
@@ -1039,7 +1330,8 @@ def test_eigh_uses_jax_lower_triangle_without_symmetrizing_or_raising():
     assert not bool(is_hermitian(tensor))
     assert_allclose(values.block(0), expected_values)
     assert_allclose(diagonal.diag().block(0), expected_values)
-    assert_allclose(vectors.block(0), expected_vectors)
+    hermitian = jnp.tril(block) + jnp.tril(block, -1).T
+    _assert_eigenpairs(from_blocks(target, {0: hermitian}), diagonal, vectors)
     assert not bool(jnp.allclose(values.block(0), symmetrized_values))
 
 

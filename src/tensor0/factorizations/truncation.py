@@ -9,10 +9,12 @@ from jax import Array
 import jax.numpy as jnp
 
 from .. import _native
+from ..tensor._tolerances import nonnegative_tolerance
 from ..tensor.sector_vector import SectorVector
 
 SectorKey = tuple[int, ...]
 KeepIndices = dict[SectorKey, tuple[int, ...]]
+_Entries = list[tuple[SectorKey, int, float, int]]
 
 
 class _TruncationStrategy:
@@ -88,16 +90,16 @@ def trunctol(
     by: Callable[[float], float] = abs,
     keep_below: bool = False,
 ) -> TruncationByValue:
-    if atol < 0 or rtol < 0:
-        raise ValueError("trunctol() tolerances must be non-negative")
     _check_callable_by(by)
-    return TruncationByValue(float(atol), float(rtol), by, keep_below)
+    return TruncationByValue(
+        nonnegative_tolerance(atol, "atol"), nonnegative_tolerance(rtol, "rtol"), by, keep_below,
+    )
 
 
 def truncerror(*, atol: float = 0.0, rtol: float = 0.0) -> TruncationByError:
-    if atol < 0 or rtol < 0:
-        raise ValueError("truncerror() tolerances must be non-negative")
-    return TruncationByError(float(atol), float(rtol))
+    return TruncationByError(
+        nonnegative_tolerance(atol, "atol"), nonnegative_tolerance(rtol, "rtol"),
+    )
 
 
 def truncspace(
@@ -128,29 +130,29 @@ def _ensure_strategy(value: object) -> _TruncationStrategy:
 def _find_truncated_indices(
     values: SectorVector,
     strategy: _TruncationStrategy,
+    entries: _Entries,
 ) -> KeepIndices:
-    strategy = _ensure_strategy(strategy)
     if isinstance(strategy, NoTruncation):
-        return {sector: tuple(range(block.shape[0])) for sector, block in values.blocks()}
+        return {sector: tuple(range(dim)) for sector, dim in values.sectors}
     if isinstance(strategy, TruncationByRank):
-        return _rank_indices(values, strategy)
+        return _rank_indices(values, strategy, entries)
     if isinstance(strategy, TruncationByValue):
-        return _value_indices(values, strategy)
+        return _value_indices(values, strategy, entries)
     if isinstance(strategy, TruncationByError):
-        return _error_indices(values, strategy)
+        return _error_indices(values, strategy, entries)
     if isinstance(strategy, TruncationSpace):
-        return _space_indices(values, strategy)
+        return _space_indices(values, strategy, entries)
     if isinstance(strategy, _CombinedTruncation):
-        left = _find_truncated_indices(values, strategy.left)
-        right = _find_truncated_indices(values, strategy.right)
+        left = _find_truncated_indices(values, strategy.left, entries)
+        right = _find_truncated_indices(values, strategy.right, entries)
         return _combine_indices(values, left, right, strategy.op)
     raise TypeError("unsupported truncation strategy")
 
 
-def _rank_indices(values: SectorVector, strategy: TruncationByRank) -> KeepIndices:
+def _rank_indices(values: SectorVector, strategy: TruncationByRank, entries: _Entries) -> KeepIndices:
     result = _empty_indices(values)
     used = 0
-    for sector, index, _value, weight in _sorted_entries(values, strategy.by, strategy.rev):
+    for sector, index, _value, weight in _sorted_entries(entries, strategy.by, strategy.rev):
         if used + weight > strategy.howmany:
             continue
         result[sector].append(index)
@@ -158,10 +160,12 @@ def _rank_indices(values: SectorVector, strategy: TruncationByRank) -> KeepIndic
     return _freeze_indices(result)
 
 
-def _value_indices(values: SectorVector, strategy: TruncationByValue) -> KeepIndices:
-    cutoff = max(strategy.atol, _weighted_norm(values) * strategy.rtol)
+def _value_indices(values: SectorVector, strategy: TruncationByValue, entries: _Entries) -> KeepIndices:
+    # Keep the inclusive absolute boundary in its original units.
+    scale, relative = _scaled_threshold(entries, 0.0, strategy.rtol)
+    cutoff = max(strategy.atol, scale * relative)
     result = _empty_indices(values)
-    for sector, index, value, _weight in _entries(values):
+    for sector, index, value, _weight in entries:
         score = strategy.by(value)
         keep = score <= cutoff if strategy.keep_below else score >= cutoff
         if keep:
@@ -169,34 +173,33 @@ def _value_indices(values: SectorVector, strategy: TruncationByValue) -> KeepInd
     return _freeze_indices(result)
 
 
-def _error_indices(values: SectorVector, strategy: TruncationByError) -> KeepIndices:
-    budget = max(strategy.atol, _weighted_norm(values) * strategy.rtol)
-    budget_squared = budget * budget
-    discarded_squared = 0.0
+def _error_indices(values: SectorVector, strategy: TruncationByError, entries: _Entries) -> KeepIndices:
+    # The entire spectrum fits; do not re-estimate its norm by pairwise hypot.
+    if strategy.rtol >= 1:
+        return _freeze_indices(_empty_indices(values))
+    scale, budget = _scaled_threshold(entries, strategy.atol, strategy.rtol)
+    discarded = 0.0
     keep = _all_index_sets(values)
-    for sector, index, value, weight in _sorted_entries(values, abs, False):
-        contribution = value * value * weight
-        if discarded_squared + contribution > budget_squared:
+    for sector, index, value, weight in _sorted_entries(entries, abs, False):
+        candidate = math.hypot(discarded, math.sqrt(weight) * (value / scale))
+        if candidate > budget:
             break
         keep[sector].remove(index)
-        discarded_squared += contribution
+        discarded = candidate
     return _freeze_indices({sector: sorted(indices) for sector, indices in keep.items()})
 
 
-def _space_indices(values: SectorVector, strategy: TruncationSpace) -> KeepIndices:
+def _space_indices(values: SectorVector, strategy: TruncationSpace, entries: _Entries) -> KeepIndices:
     if values.sector_type != strategy.space.sector_spec:
         raise ValueError("truncation space sector family must match singular values")
-    limits = {sector: dim for sector, dim in strategy.space.sectors}
+    limits = dict(strategy.space.sectors)
+    candidates: dict[SectorKey, list[tuple[int, float]]] = {sector: [] for sector in values.keys()}
+    for sector, index, value, _ in entries:
+        candidates[sector].append((index, value))
     result = _empty_indices(values)
-    for sector, block in values.blocks():
-        limit = min(int(block.shape[0]), limits.get(sector, 0))
-        candidates = [
-            (index, float(abs(raw_value)))
-            for index, raw_value in enumerate(jax.device_get(block))
-        ]
-        candidates.sort(key=lambda item: strategy.by(item[1]), reverse=strategy.rev)
-        selected = sorted(index for index, _value in candidates[:limit])
-        result[sector].extend(selected)
+    for sector, block in candidates.items():
+        block.sort(key=lambda item: strategy.by(item[1]), reverse=strategy.rev)
+        result[sector] = sorted(index for index, _ in block[:limits.get(sector, 0)])
     return _freeze_indices(result)
 
 
@@ -207,7 +210,7 @@ def _combine_indices(
     op: str,
 ) -> KeepIndices:
     result = _empty_indices(values)
-    for sector, block in values.blocks():
+    for sector, dim in values.sectors:
         left_set = set(left.get(sector, ()))
         right_set = set(right.get(sector, ()))
         if op == "intersection":
@@ -216,52 +219,51 @@ def _combine_indices(
             selected = left_set | right_set
         else:
             raise ValueError(f"unknown truncation combination {op!r}")
-        result[sector].extend(index for index in range(block.shape[0]) if index in selected)
+        result[sector].extend(index for index in range(dim) if index in selected)
     return _freeze_indices(result)
 
 
-def _truncation_error(values: SectorVector, indices: KeepIndices) -> Array:
+def _truncation_error(values: SectorVector, indices: KeepIndices, entries: _Entries) -> Array:
     keep = {sector: set(index_tuple) for sector, index_tuple in indices.items()}
-    error_squared = 0.0
-    for sector, index, value, weight in _entries(values):
-        if index not in keep.get(sector, set()):
-            error_squared += value * value * weight
-    dtype = getattr(values.storage.data, "dtype", None)
-    return jnp.asarray(math.sqrt(error_squared), dtype=dtype)
+    error = math.hypot(*(
+        math.sqrt(weight) * value for sector, index, value, weight in entries
+        if index not in keep[sector]
+    ))
+    return jnp.asarray(error, dtype=values.storage.data.dtype)
 
 
-def _weighted_norm(values: SectorVector) -> float:
-    total = 0.0
-    for _sector, _index, value, weight in _entries(values):
-        total += value * value * weight
-    return math.sqrt(total)
+def _scaled_threshold(entries: _Entries, atol: float, rtol: float) -> tuple[float, float]:
+    # Compare errors in scaled units: the full norm can overflow even when
+    # its relative threshold is finite. Scale absolute-only budgets by atol.
+    if not rtol:
+        return (atol, 1.0) if atol else (1.0, 0.0)
+    largest = max((value for _, _, value, _ in entries), default=0.0)
+    scale = max(largest, atol) or 1.0
+    norm = math.hypot(*(math.sqrt(weight) * (value / scale) for _, _, value, weight in entries))
+    return scale, max(atol / scale, norm * rtol)
 
 
-def _entries(values: SectorVector) -> list[tuple[SectorKey, int, float, int]]:
-    entries: list[tuple[SectorKey, int, float, int]] = []
-    for sector, block in values.blocks():
+def _entries(values: SectorVector) -> _Entries:
+    # Selection and discarded-weight calculation share a single host snapshot.
+    packed = jax.device_get(values.storage.data)
+    entries: _Entries = []
+    for sector, interval in values.structure.items():
         weight = values.sector_type.quantum_dim(sector)
-        for index, raw_value in enumerate(jax.device_get(block)):
+        for index, raw_value in enumerate(packed[interval]):
             entries.append((sector, index, float(abs(raw_value)), weight))
     return entries
 
 
-def _sorted_entries(
-    values: SectorVector,
-    by: Callable[[float], float],
-    rev: bool,
-) -> list[tuple[SectorKey, int, float, int]]:
-    entries = _entries(values)
-    entries.sort(key=lambda entry: by(entry[2]), reverse=rev)
-    return entries
+def _sorted_entries(entries: _Entries, by: Callable[[float], float], rev: bool) -> _Entries:
+    return sorted(entries, key=lambda entry: by(entry[2]), reverse=rev)
 
 
 def _empty_indices(values: SectorVector) -> dict[SectorKey, list[int]]:
-    return {sector: [] for sector, _block in values.blocks()}
+    return {sector: [] for sector in values.keys()}
 
 
 def _all_index_sets(values: SectorVector) -> dict[SectorKey, set[int]]:
-    return {sector: set(range(block.shape[0])) for sector, block in values.blocks()}
+    return {sector: set(range(dim)) for sector, dim in values.sectors}
 
 
 def _freeze_indices(indices: dict[SectorKey, list[int]]) -> KeepIndices:

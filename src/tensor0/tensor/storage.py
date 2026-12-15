@@ -6,6 +6,7 @@ from typing import Protocol, cast
 
 from jax import Array
 from jax.core import Tracer
+import jax.numpy as jnp
 
 
 @dataclass(frozen=True, eq=False, init=False)
@@ -20,6 +21,13 @@ class VectorStorage:
 
 class _Sliceable(Protocol):
     def __getitem__(self, key: slice, /) -> object: ...
+
+
+def _as_scalar_array(value: object, argument_name: str) -> Array:
+    scalar = jnp.asarray(value)
+    if scalar.shape != ():
+        raise TypeError(f"{argument_name} must be a scalar")
+    return scalar
 
 
 def _require_jax_storage_data(

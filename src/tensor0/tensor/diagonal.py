@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING, SupportsFloat
 
 from jax import Array
@@ -12,11 +12,15 @@ from jax.typing import DTypeLike
 from .. import _native
 from ..structure.layout import get_sectorstructure
 from ..structure.spaces import dim as space_dim, hom, reduced_dim, storage_dim
+from ._blocks import _matrix_runs
+from ._metric import _weighted_norm
 from ._tolerances import default_pseudoinverse_rtol, nonnegative_tolerance
 from .sector_vector import SectorVector
 from .storage import (
     VectorStorage,
+    _as_scalar_array,
     _pytree_vector_storage,
+    _require_jax_storage_data,
     _require_unbatched_storage,
     _validate_vector_storage_data,
 )
@@ -226,21 +230,11 @@ class DiagonalTensorMap:
 
     def norm(self, p: SupportsFloat = 2) -> Array:
         _require_unbatched_storage(self.storage.data, "norm()")
-        p_value = float(p)
-        if p_value == math.inf:
-            return _max_abs_diagonal_entry(self)
-        if not math.isfinite(p_value) or p_value <= 0:
-            raise ValueError("norm() requires positive finite p or inf")
-
-        total = jnp.asarray(
-            0,
-            dtype=jnp.abs(jnp.asarray(self.storage.data).reshape(-1)[:0]).dtype,
+        blocks = tuple(
+            (interval, self.index_space.sector_spec.quantum_dim(sector))
+            for sector, interval in self.diag().structure.items()
         )
-        sector_type = self.index_space.sector_spec
-        for coupled, values in self.diag().blocks():
-            weight = sector_type.quantum_dim(coupled)
-            total = total + weight * jnp.sum(jnp.abs(values) ** p_value)
-        return total ** (1.0 / p_value)
+        return _weighted_norm(jnp.asarray(self.storage.data), blocks, float(p))
 
     def adjoint(self) -> DiagonalTensorMap:
         _require_unbatched_storage(self.storage.data, "adjoint()")
@@ -362,7 +356,35 @@ class DiagonalTensorMap:
                 "TensorMap spaces are not composable: "
                 "left domain must equal right codomain",
             )
-        return self.to_tensor_map() @ other
+        return self._compose_tensor(other, left=True)
+
+    def _compose_tensor(self, tensor: TensorMap, *, left: bool) -> TensorMap:
+        from .tensor_map import TensorMap
+
+        diagonal = self.diag()
+        pieces = []
+        sectors = tensor.blocksectors
+        if sectors and sectors == diagonal.blocksectors:
+            data = _require_jax_storage_data(self.storage.data, "matmul()")
+            start = 0
+            for block in _matrix_runs(tensor):
+                *batch, m, n = block.shape
+                shape = (*batch, m, 1) if left else (*batch, 1, n)
+                stop = start + math.prod(shape)
+                values = data[start:stop].reshape(shape)
+                pieces.append((values * block if left else block * values).reshape(-1))
+                start = stop
+        else:
+            # Missing matrix sectors leave gaps in the packed diagonal.
+            for sector, block in tensor.blocks():
+                values = diagonal.block(sector)
+                scaled = values[:, None] * block if left else block * values[None, :]
+                pieces.append(scaled.reshape(-1))
+        data = (
+            jnp.concatenate(pieces) if pieces
+            else jnp.empty((0,), dtype=jnp.result_type(self.dtype, tensor.dtype))
+        )
+        return TensorMap(tensor.space, data)
 
     def __neg__(self) -> DiagonalTensorMap:
         return self.scale(-1)
@@ -390,22 +412,6 @@ class DiagonalTensorMap:
     def __truediv__(self, other: object) -> DiagonalTensorMap:
         scalar = _as_scalar_array(other, "divisor")
         return self.scale(jnp.ones_like(scalar) / scalar)
-
-
-def _as_scalar_array(value: object, argument_name: str) -> Array:
-    scalar = jnp.asarray(value)
-    if scalar.shape != ():
-        raise TypeError(f"{argument_name} must be a scalar")
-    return scalar
-
-
-def _max_abs_diagonal_entry(diagonal: DiagonalTensorMap) -> Array:
-    dtype = jnp.abs(jnp.asarray(diagonal.storage.data).reshape(-1)[:0]).dtype
-    max_value = jnp.asarray(0, dtype=dtype)
-    for _coupled, values in diagonal.diag().blocks():
-        if values.size > 0:
-            max_value = jnp.maximum(max_value, jnp.max(jnp.abs(values)))
-    return max_value
 
 
 def _diagonal_flatten(

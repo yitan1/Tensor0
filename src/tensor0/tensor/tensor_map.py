@@ -27,13 +27,16 @@ from ..structure.spaces import (
     storage_dim,
 )
 from ._blocks import (
+    _matrix_runs,
+    _pack_runs,
     normalize_fusiontree_pair_key as _normalize_fusiontree_pair_key,
-    pack_blocks as _pack_blocks,
     pack_complete_blocks as _pack_complete_blocks,
 )
+from ._metric import _accumulation_dtype, _metric_blocks, _weighted_norm
 from .diagonal import DiagonalTensorMap
 from .storage import (
     VectorStorage,
+    _as_scalar_array,
     _pytree_vector_storage,
     _require_jax_storage_data,
     _require_unbatched_storage,
@@ -437,7 +440,7 @@ class TensorMap:
         alpha: object = 1,
         beta: object = 1,
     ) -> TensorMap:
-        _require_tensor_map(other, "add")
+        _require_tensor_map_type(other, "add")
         if self.space != other.space:
             raise ValueError("TensorMap spaces are not compatible for add")
 
@@ -455,44 +458,31 @@ class TensorMap:
         return TensorMap(self.space, jnp.asarray(data, dtype=dtype))
 
     def inner(self, other: TensorMap) -> Array:
-        _require_tensor_map(other, "inner")
+        _require_tensor_map_type(other, "inner")
         if self.space != other.space:
             raise ValueError("TensorMap spaces are not compatible for inner")
 
         left_data = _require_jax_storage_data(self.storage.data, "inner()")
         right_data = _require_jax_storage_data(other.storage.data, "inner()")
-        total = jnp.asarray(0, dtype=jnp.result_type(left_data, right_data))
-        sector_type = self.space.sector_spec
-        for (coupled, left), (_other_coupled, right) in zip(
-            self.blocks(),
-            other.blocks(),
-            strict=True,
-        ):
-            weight = sector_type.quantum_dim(coupled)
-            total = total + weight * jnp.vdot(left, right)
-        return total
+        dtype = jnp.result_type(left_data, right_data)
+        blocks = _metric_blocks(self.space)
+        # Boolean dots reduce with OR within each sector, not across sectors.
+        if dtype != jnp.bool_ and all(weight == 1 for _, weight in blocks):
+            return jnp.vdot(left_data, right_data)
+        accumulator = _accumulation_dtype(dtype)
+        total = jnp.asarray(0, dtype=accumulator or dtype)
+        for interval, weight in blocks:
+            total = total + weight * jnp.vdot(
+                left_data[interval], right_data[interval], preferred_element_type=accumulator,
+            )
+        return total.astype(dtype) if accumulator is not None else total
 
     def dot(self, other: TensorMap) -> Array:
         return self.inner(other)
 
     def norm(self, p: SupportsFloat = 2) -> Array:
-        if p == jnp.inf or p == float("inf"):
-            return _max_abs_block_entry(self)
-
-        p_value = float(p)
-        if not math.isfinite(p_value) or p_value <= 0:
-            raise ValueError("norm() requires positive finite p or inf")
-
-        if p_value == 2.0:
-            return jnp.sqrt(jnp.real(self.inner(self)))
-
         data = _require_jax_storage_data(self.storage.data, "norm()")
-        total = jnp.asarray(0, dtype=jnp.abs(data.reshape(-1)[:0]).dtype)
-        sector_type = self.space.sector_spec
-        for coupled, block in self.blocks():
-            weight = sector_type.quantum_dim(coupled)
-            total = total + weight * jnp.sum(jnp.abs(block) ** p_value)
-        return total ** (1.0 / p_value)
+        return _weighted_norm(data, _metric_blocks(self.space), float(p))
 
     def normalized(self, p: SupportsFloat = 2) -> TensorMap:
         return self.normalize(p=p)
@@ -502,17 +492,9 @@ class TensorMap:
 
     def adjoint(self) -> TensorMap:
         result_space = hom(self.space.domain, self.space.codomain)
-        block_arrays = SectorDict(
-            (coupled, jnp.conj(block.T)) for coupled, block in self.blocks()
-        )
-        return TensorMap(
-            result_space,
-            _pack_blocks(
-                result_space,
-                block_arrays,
-                dtype=self.dtype,
-            ),
-        )
+        # Swapping domain and codomain preserves the ordered sector intersection.
+        parts = [jnp.conj(block.mT) for block in _matrix_runs(self)]
+        return TensorMap(result_space, jnp.asarray(_pack_runs(parts, self.dtype), dtype=self.dtype))
 
     def real(self) -> TensorMap:
         data = _require_jax_storage_data(self.storage.data, "real()")
@@ -545,12 +527,13 @@ class TensorMap:
             )
 
         data = _require_jax_storage_data(self.storage.data, "tr()")
-        total = jnp.asarray(0, dtype=data.dtype)
+        accumulator = _accumulation_dtype(data.dtype)
+        total = jnp.asarray(0, dtype=accumulator or data.dtype)
         sector_type = self.space.sector_spec
         for coupled, block in self.blocks():
             weight = sector_type.quantum_dim(coupled)
-            total = total + weight * jnp.trace(block)
-        return total
+            total = total + weight * jnp.trace(block, dtype=accumulator)
+        return total.astype(data.dtype) if accumulator is not None else total
 
     def diag(self) -> SectorDict[Array]:
         return SectorDict((coupled, jnp.diag(block)) for coupled, block in self.blocks())
@@ -588,7 +571,7 @@ class TensorMap:
                     "TensorMap spaces are not composable: "
                     "left domain must equal right codomain",
                 )
-            return self @ other.to_tensor_map()
+            return other._compose_tensor(self, left=False)
 
         if not isinstance(other, TensorMap):
             return NotImplemented
@@ -736,28 +719,16 @@ def from_blocks(
     )
 
 
-def _require_tensor_map(tensor: object, function_name: str) -> None:
+def _require_tensor_map_type(tensor: object, function_name: str) -> TensorMap:
     if not isinstance(tensor, TensorMap):
         raise TypeError(f"{function_name}() requires a TensorMap")
+    return tensor
 
 
-def _as_scalar_array(value: object, argument_name: str) -> Array:
-    scalar = jnp.asarray(value)
-    if scalar.shape != ():
-        raise TypeError(f"{argument_name} must be a scalar")
-    return scalar
-
-
-def _max_abs_block_entry(tensor: TensorMap) -> Array:
-    data = _require_jax_storage_data(tensor.storage.data, "norm()")
-    max_value = jnp.asarray(
-        0,
-        dtype=jnp.abs(data.reshape(-1)[:0]).dtype,
-    )
-    for _coupled, block in tensor.blocks():
-        block_abs = jnp.max(jnp.abs(block))
-        max_value = jnp.maximum(max_value, block_abs)
-    return max_value
+def _require_tensor_map(tensor: object, function_name: str) -> TensorMap:
+    tensor = _require_tensor_map_type(tensor, function_name)
+    _require_unbatched_storage(tensor.storage.data, function_name)
+    return tensor
 
 
 def _tensormap_flatten(

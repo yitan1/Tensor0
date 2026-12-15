@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tensor0 import (
@@ -84,6 +85,20 @@ def test_sectorvector_block_access_by_sector_key():
 
     with pytest.raises(KeyError):
         vector.block(2)
+
+
+def test_non_jax_storage_exposes_metadata_but_not_mutable_block_views():
+    bond = space(U1Irrep, {0: 2})
+    raw = np.array([1., 2.], dtype=np.float32)
+    for vector in (SectorVector(bond, raw), DiagonalTensorMap(bond, raw).diag()):
+        assert vector.storage.data is raw
+        assert vector.hasblock(0) and vector.get(1, "missing") == "missing"
+        with pytest.raises(KeyError):
+            vector.block(1)
+        for read in (lambda: vector.block(0), lambda: vector.get(0),
+                     vector.values, vector.pairs, vector.blocks):
+            with pytest.raises(TypeError, match="requires JAX-backed storage"):
+                read()
 
 
 def test_sectorvector_blocks_returns_space_order_pairs():

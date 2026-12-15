@@ -15,6 +15,13 @@ def _validate_algorithm(algorithm, *, allow_callable=False):
                          + (' or a compact matrix callable' if allow_callable else ''))
 
 
+def _linalg_dtype(dtype: jnp.dtype) -> jnp.dtype:
+    # Match JAX linalg promotion, including empty spectra and explicit lax drivers.
+    if jnp.issubdtype(dtype, jnp.inexact):
+        return dtype
+    return jnp.dtype(jnp.float64 if dtype.itemsize == 8 else jnp.float32)
+
+
 @overload
 def matrix_svd(matrix: ArrayLike, *, full_matrices: bool = False,
                compute_uv: Literal[True] = True, algorithm=None) -> tuple[Array, Array, Array]: ...
@@ -46,5 +53,6 @@ def matrix_svd(matrix: ArrayLike, *, full_matrices: bool = False,
         'jacobi': jax.lax.linalg.SvdAlgorithm.JACOBI,
         'divide_and_conquer': jax.lax.linalg.SvdAlgorithm.DIVIDE_AND_CONQUER,
     }[algorithm]
-    return jax.lax.linalg.svd(matrix, full_matrices=full_matrices,
+    array = jnp.asarray(matrix)
+    return jax.lax.linalg.svd(array.astype(_linalg_dtype(array.dtype)), full_matrices=full_matrices,
                               compute_uv=compute_uv, algorithm=selected)

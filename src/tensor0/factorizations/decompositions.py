@@ -1,22 +1,25 @@
 from __future__ import annotations
 
-from .matrix import matrix_svd, _validate_algorithm
+from .matrix import matrix_svd, _linalg_dtype, _validate_algorithm
 
 from collections.abc import Callable
 from typing import Literal
 
-from jax import Array
+import jax
+from jax import Array, lax
+from jax.core import Tracer
 import jax.numpy as jnp
 
 from .. import _native
 from ..structure.spaces import fuse, hom, infimum
-from ..tensor._blocks import _packed_sector_values, pack_blocks
-from ..tensor._orthogonal import positive_qr
+from ..tensor._blocks import _matrix_runs, _pack_runs, pack_blocks
+from ..tensor._orthogonal import _QR_MAX_BATCHED_BLOCK_SIZE, positive_qr
+from ..tensor._tolerances import nonnegative_tolerance
 from ..tensor.diagonal import DiagonalTensorMap
+from ..tensor.linalg import _is_hermitian_block
 from ..tensor.sector_vector import SectorVector
-from ..tensor.storage import _require_unbatched_storage
-from ..tensor.tensor_map import TensorMap
-from .truncation import _ensure_strategy, _find_truncated_indices, _truncation_error, notrunc
+from ..tensor.tensor_map import TensorMap, _require_tensor_map
+from .truncation import KeepIndices, NoTruncation, _ensure_strategy, _entries, _find_truncated_indices, _truncation_error
 
 
 # Orthogonal decompositions
@@ -24,47 +27,31 @@ from .truncation import _ensure_strategy, _find_truncated_indices, _truncation_e
 
 def qr_compact(tensor: TensorMap) -> tuple[TensorMap, TensorMap]:
     """Return the compact blockwise QR factorization of a TensorMap."""
-    tensor = _require_tensor_map(tensor, "qr_compact")
-    bond = _compact_bond(tensor)
-    blocks = tensor.blocks()
-
-    q_blocks: dict[tuple[int, ...], Array] = {}
-    r_blocks: dict[tuple[int, ...], Array] = {}
-    factor_dtype = jnp.result_type(tensor.storage.data, 0.0)
-    for coupled, block in blocks:
-        q_block, r_block = positive_qr(block)
-        q_blocks[coupled] = q_block
-        r_blocks[coupled] = r_block
-        factor_dtype = q_block.dtype
-
-    q_space = hom(tensor.space.codomain, (bond,))
-    r_space = hom((bond,), tensor.space.domain)
-    return (
-        TensorMap(q_space, pack_blocks(q_space, q_blocks, dtype=factor_dtype)),
-        TensorMap(r_space, pack_blocks(r_space, r_blocks, dtype=factor_dtype)),
-    )
+    return _orthogonal_factors(_require_tensor_map(tensor, "qr_compact"), lq=False)
 
 
 def lq_compact(tensor: TensorMap) -> tuple[TensorMap, TensorMap]:
     """Return the compact blockwise LQ factorization of a TensorMap."""
-    tensor = _require_tensor_map(tensor, "lq_compact")
+    return _orthogonal_factors(_require_tensor_map(tensor, "lq_compact"), lq=True)
+
+
+def _orthogonal_factors(tensor: TensorMap, *, lq: bool) -> tuple[TensorMap, TensorMap]:
     bond = _compact_bond(tensor)
-    blocks = tensor.blocks()
+    left, right = [], []
+    for block in _matrix_runs(tensor, max_block_size=_QR_MAX_BATCHED_BLOCK_SIZE):
+        if lq:
+            q, r = positive_qr(jnp.conj(block.mT))
+            left.append(jnp.conj(r.mT))
+            right.append(jnp.conj(q.mT))
+        else:
+            q, r = positive_qr(block)
+            left.append(q)
+            right.append(r)
 
-    l_blocks: dict[tuple[int, ...], Array] = {}
-    q_blocks: dict[tuple[int, ...], Array] = {}
-    factor_dtype = jnp.result_type(tensor.storage.data, 0.0)
-    for coupled, block in blocks:
-        q_adjoint, r_adjoint = positive_qr(jnp.conj(block.T))
-        l_blocks[coupled] = jnp.conj(r_adjoint.T)
-        q_blocks[coupled] = jnp.conj(q_adjoint.T)
-        factor_dtype = q_adjoint.dtype
-
-    l_space = hom(tensor.space.codomain, (bond,))
-    q_space = hom((bond,), tensor.space.domain)
+    dtype = _linalg_dtype(tensor.dtype)
     return (
-        TensorMap(l_space, pack_blocks(l_space, l_blocks, dtype=factor_dtype)),
-        TensorMap(q_space, pack_blocks(q_space, q_blocks, dtype=factor_dtype)),
+        TensorMap(hom(tensor.space.codomain, (bond,)), _pack_runs(left, dtype)),
+        TensorMap(hom((bond,), tensor.space.domain), _pack_runs(right, dtype)),
     )
 
 
@@ -138,24 +125,12 @@ def eigh_vals(tensor: TensorMap) -> SectorVector:
     """
     tensor = _require_endomorphism(tensor, "eigh_vals")
     bond = _eigh_bond(tensor)
-    blocks = tensor.blocks()
-
-    value_blocks: dict[tuple[int, ...], Array] = {}
-    factor_dtype = jnp.result_type(tensor.storage.data, 0.0)
-    value_dtype = jnp.real(jnp.zeros((), dtype=factor_dtype)).dtype
-    for coupled, block in blocks:
-        values = jnp.linalg.eigvalsh(
-            block,
-            UPLO="L",
-            symmetrize_input=False,
-        )
-        value_blocks[coupled] = values
-        value_dtype = values.dtype
-
-    return SectorVector(
-        bond,
-        _packed_sector_values(bond, value_blocks, dtype=value_dtype),
-    )
+    values = [
+        jnp.linalg.eigvalsh(block, UPLO="L", symmetrize_input=False)
+        for block in _matrix_runs(tensor)
+    ]
+    dtype = _linalg_dtype(tensor.dtype)
+    return SectorVector(bond, _pack_runs(values, jnp.zeros((), dtype=dtype).real.dtype))
 
 
 def eigh_full(tensor: TensorMap) -> tuple[DiagonalTensorMap, TensorMap]:
@@ -163,36 +138,75 @@ def eigh_full(tensor: TensorMap) -> tuple[DiagonalTensorMap, TensorMap]:
 
     Hermiticity is a numerical precondition and is not checked by this function.
     """
-    tensor = _require_endomorphism(tensor, "eigh_full")
-    bond = _eigh_bond(tensor)
-    blocks = tensor.blocks()
+    return _eigh(_require_endomorphism(tensor, "eigh_full"), None)
 
-    value_blocks: dict[tuple[int, ...], Array] = {}
-    vector_blocks: dict[tuple[int, ...], Array] = {}
-    vector_dtype = jnp.result_type(tensor.storage.data, 0.0)
-    value_dtype = jnp.real(jnp.zeros((), dtype=vector_dtype)).dtype
-    for coupled, block in blocks:
-        values, vectors = jnp.linalg.eigh(
-            block,
-            UPLO="L",
-            symmetrize_input=False,
-        )
-        value_blocks[coupled] = values
-        vector_blocks[coupled] = vectors
-        value_dtype = values.dtype
-        vector_dtype = vectors.dtype
+
+def _eigh(tensor: TensorMap, trunc) -> tuple[DiagonalTensorMap, TensorMap]:
+    bond = _eigh_bond(tensor)
+    values, vectors = [], []
+    for block in _matrix_runs(tensor):
+        w, v = jnp.linalg.eigh(block, UPLO="L", symmetrize_input=False)
+        values.append(w)
+        vectors.append(v)
+
+    dtype = _linalg_dtype(tensor.dtype)
+    diagonal = DiagonalTensorMap(bond, _pack_runs(values, jnp.finfo(dtype).dtype))
+    if trunc is not None:
+        spectrum = diagonal.diag()
+        selected = _find_truncated_indices(spectrum, trunc, _entries(spectrum))
+        keep = {sector: tuple(sorted(indices)) for sector, indices in selected.items()}
+        if any(len(keep[sector]) != dim for sector, dim in bond.sectors):
+            values, vectors = _select_eigh_runs(values, vectors, bond, keep)
+            bond = _truncated_bond(spectrum, keep)
+            diagonal = DiagonalTensorMap(bond, _pack_runs(values, diagonal.dtype))
 
     vector_space = hom(tensor.space.codomain, (bond,))
-    return (
-        DiagonalTensorMap(
-            bond,
-            _packed_sector_values(bond, value_blocks, dtype=value_dtype),
-        ),
-        TensorMap(
-            vector_space,
-            pack_blocks(vector_space, vector_blocks, dtype=vector_dtype),
-        ),
+    return diagonal, TensorMap(vector_space, _pack_runs(vectors, dtype))
+
+
+def _select_eigh_runs(
+    values: list[Array], vectors: list[Array], bond: _native.ElementarySpace, keep: KeepIndices,
+) -> tuple[list[Array], list[Array]]:
+    sectors = iter(bond.sectors)
+    value_parts: list[Array] = []
+    vector_parts: list[Array] = []
+    for w, v in zip(values, vectors, strict=True):
+        for i in range(w.shape[0] if w.ndim == 2 else 1):
+            sector, _ = next(sectors)
+            if not keep[sector]:
+                continue
+            indices = _selection(keep[sector])
+            # Packing flattens each result, so a singleton batch axis is harmless.
+            wi, vi = w, v
+            if w.ndim == 2:
+                wi = lax.slice_in_dim(w, i, i + 1)
+                vi = lax.slice_in_dim(v, i, i + 1)
+            value_parts.append(_take_selected(wi, indices, axis=-1))
+            vector_parts.append(_take_selected(vi, indices, axis=-1))
+    return value_parts, vector_parts
+
+
+def _truncated_bond(values: SectorVector, keep: KeepIndices) -> _native.ElementarySpace:
+    sector_dims = tuple(
+        (sector, len(indices))
+        for sector, _dim in values.sectors
+        if (indices := keep.get(sector, ()))
     )
+    return _native.make_space(values.sector_type, sector_dims, False)
+
+
+def _selection(indices: tuple[int, ...]) -> slice | Array:
+    # Only retained sectors reach this point. Preserve custom ranking order.
+    start = indices[0]
+    if indices == tuple(range(start, start + len(indices))):
+        return slice(start, start + len(indices))
+    return jnp.asarray(indices, dtype=jnp.int32)
+
+
+def _take_selected(block: Array, indices: slice | Array, axis: int) -> Array:
+    if isinstance(indices, slice):
+        return lax.slice_in_dim(block, indices.start, indices.stop, axis=axis)
+    return jnp.take(block, indices, axis=axis)
 
 
 def eigh_trunc(
@@ -207,48 +221,9 @@ def eigh_trunc(
     numerical precondition and is not checked by this function.
     """
     tensor = _require_endomorphism(tensor, "eigh_trunc")
-    if trunc is None:
-        return eigh_full(tensor)
-    trunc = _ensure_strategy(trunc)
-
-    diagonal, vectors = eigh_full(tensor)
-    values = diagonal.diag()
-    selected = _find_truncated_indices(values, trunc)
-    keep = {sector: tuple(sorted(indices)) for sector, indices in selected.items()}
-
-    sector_dims = tuple(
-        (sector, len(indices))
-        for sector, _dim in values.sectors
-        if (indices := keep.get(sector, ()))
-    )
-    bond = _native.make_space(values.sector_type, sector_dims, False)
-    vector_space = hom(tensor.space.codomain, (bond,))
-
-    value_blocks: dict[tuple[int, ...], Array] = {}
-    vector_blocks: dict[tuple[int, ...], Array] = {}
-    for sector, _dim in bond.sectors:
-        indices = jnp.asarray(keep[sector], dtype=jnp.int32)
-        value_blocks[sector] = jnp.take(values.block(sector), indices, axis=0)
-        vector_blocks[sector] = jnp.take(vectors.block(sector), indices, axis=1)
-
-    return (
-        DiagonalTensorMap(
-            bond,
-            _packed_sector_values(
-                bond,
-                value_blocks,
-                dtype=diagonal.storage.data.dtype,
-            ),
-        ),
-        TensorMap(
-            vector_space,
-            pack_blocks(
-                vector_space,
-                vector_blocks,
-                dtype=vectors.storage.data.dtype,
-            ),
-        ),
-    )
+    if trunc is None or isinstance(trunc, NoTruncation):
+        return _eigh(tensor, None)
+    return _eigh(tensor, _ensure_strategy(trunc))
 
 
 def is_hermitian(
@@ -259,12 +234,16 @@ def is_hermitian(
 ) -> Array:
     """Return whether every block of a TensorMap endomorphism is Hermitian."""
     tensor = _require_endomorphism(tensor, "is_hermitian")
+    if not isinstance(atol, Tracer):
+        atol = nonnegative_tolerance(atol, "atol")
+    if not isinstance(rtol, Tracer):
+        rtol = nonnegative_tolerance(rtol, "rtol")
 
     result = jnp.asarray(True)
     for _coupled, block in tensor.blocks():
         result = jnp.logical_and(
             result,
-            jnp.allclose(block, jnp.conj(block.T), atol=atol, rtol=rtol),
+            _is_hermitian_block(block, atol, rtol),
         )
     return result
 
@@ -289,43 +268,92 @@ def _require_endomorphism(tensor: object, function_name: str) -> TensorMap:
 def svd_vals(tensor: TensorMap, *, algorithm=None) -> SectorVector:
     """Sector singular values with an optional backend algorithm name. See docs/usage.md#algorithm-selection-and-custom-matrix-rules for the contract."""
     _validate_algorithm(algorithm, allow_callable=False)
-    tensor = _require_tensor_map(tensor, "svd_vals")
+    values, _ = _svd_vals(_require_tensor_map(tensor, "svd_vals"), algorithm)
+    return values
 
-    sector_ranks, s_blocks, singular_dtype = _singular_value_blocks(tensor, algorithm=algorithm)
+
+def _svd_vals(tensor: TensorMap, algorithm) -> tuple[SectorVector, int]:
+    largest = 0
+    sector_ranks: list[tuple[tuple[int, ...], int]] = []
+    s_parts: list[Array] = []
+
+    for coupled, block in tensor.blocks():
+        largest = max(largest, *block.shape)
+        s_block = matrix_svd(block, compute_uv=False, algorithm=algorithm)
+        rank = int(s_block.shape[0])
+        if rank > 0:
+            sector_ranks.append((coupled, rank))
+            s_parts.append(s_block)
+
     bond = _compact_bond(tensor)
     _check_svd_sector_ranks(bond, sector_ranks, "svd_vals")
-    return SectorVector(
-        bond,
-        _packed_sector_values(bond, s_blocks, dtype=singular_dtype),
-    )
+    return SectorVector(bond, _pack_runs(s_parts, jnp.finfo(_linalg_dtype(tensor.dtype)).dtype)), largest
+
+
+def _compact_svd_block(
+    block: Array, algorithm: str | Callable[[Array], tuple[Array, Array, Array]] | None,
+) -> tuple[Array, Array, Array]:
+    if not callable(algorithm):
+        return matrix_svd(block, algorithm=algorithm)
+
+    block = block.astype(_linalg_dtype(block.dtype))
+    u_block, s_block, vh_block = algorithm(block)
+    rank = min(block.shape)
+    if (u_block.shape != (block.shape[0], rank)
+            or s_block.shape != (rank,)
+            or vh_block.shape != (rank, block.shape[1])):
+        raise ValueError('compact SVD callable returned invalid shapes')
+    if (u_block.dtype != block.dtype or vh_block.dtype != block.dtype
+            or s_block.dtype != block.real.dtype):
+        raise TypeError('compact SVD callable must preserve matrix and real singular-value dtypes')
+    return u_block, s_block, vh_block
 
 
 def svd_compact(tensor: TensorMap, *, algorithm=None) -> tuple[TensorMap, DiagonalTensorMap, TensorMap]:
     """Compact sector SVD; algorithm may be a compact matrix callable. See docs/usage.md#algorithm-selection-and-custom-matrix-rules for the contract."""
+    u_parts, _, vh_parts, s = _compact_svd_parts(tensor, algorithm)
+    return _pack_compact_svd(tensor, u_parts, s, vh_parts)
+
+
+def _compact_svd_parts(
+    tensor: TensorMap, algorithm,
+) -> tuple[list[Array], list[Array], list[Array], DiagonalTensorMap]:
     _validate_algorithm(algorithm, allow_callable=True)
     tensor = _require_tensor_map(tensor, "svd_compact")
 
-    sector_ranks, u_blocks, s_blocks, vh_blocks, tensor_dtype, singular_dtype = (
-        _compact_svd_blocks(tensor, algorithm=algorithm)
-    )
+    sector_ranks: list[tuple[tuple[int, ...], int]] = []
+    u_parts: list[Array] = []
+    s_parts: list[Array] = []
+    vh_parts: list[Array] = []
+    tensor_dtype = _linalg_dtype(tensor.dtype)
+
+    for coupled, block in tensor.blocks():
+        u_block, s_block, vh_block = _compact_svd_block(block, algorithm)
+        rank = int(s_block.shape[0])
+        if rank > 0:
+            sector_ranks.append((coupled, rank))
+            u_parts.append(u_block)
+            s_parts.append(s_block)
+            vh_parts.append(vh_block)
+
     bond = _compact_bond(tensor)
+    # The rank check also verifies the packing order for all three factors.
     _check_svd_sector_ranks(bond, sector_ranks, "svd_compact")
+    s = DiagonalTensorMap(bond, _pack_runs(s_parts, jnp.finfo(tensor_dtype).dtype))
+    return u_parts, s_parts, vh_parts, s
+
+
+def _pack_compact_svd(
+    tensor: TensorMap, u_parts: list[Array], s: DiagonalTensorMap, vh_parts: list[Array],
+) -> tuple[TensorMap, DiagonalTensorMap, TensorMap]:
+    bond = s.index_space
+    tensor_dtype = _linalg_dtype(tensor.dtype)
     u_space = hom(tensor.space.codomain, (bond,))
     vh_space = hom((bond,), tensor.space.domain)
-
     return (
-        TensorMap(
-            u_space,
-            pack_blocks(u_space, u_blocks, dtype=tensor_dtype),
-        ),
-        DiagonalTensorMap(
-            bond,
-            _packed_sector_values(bond, s_blocks, dtype=singular_dtype),
-        ),
-        TensorMap(
-            vh_space,
-            pack_blocks(vh_space, vh_blocks, dtype=tensor_dtype),
-        ),
+        TensorMap(u_space, jnp.asarray(_pack_runs(u_parts, tensor_dtype), dtype=tensor_dtype)),
+        s,
+        TensorMap(vh_space, jnp.asarray(_pack_runs(vh_parts, tensor_dtype), dtype=tensor_dtype)),
     )
 
 
@@ -342,6 +370,12 @@ def svd_full(tensor: TensorMap, *, algorithm=None) -> tuple[TensorMap, TensorMap
     u_space = hom(tensor.space.codomain, (fused_codomain,))
     s_space = hom((fused_codomain,), (fused_domain,))
     vh_space = hom((fused_domain,), tensor.space.domain)
+
+    # S has no block in a one-sided sector, but the full bases must be unitary.
+    for factor, blocks in ((fused_codomain, u_blocks), (fused_domain, vh_blocks)):
+        for sector, size in factor.sectors:
+            if sector not in blocks:
+                blocks[sector] = jnp.eye(size, dtype=tensor_dtype)
 
     return (
         TensorMap(
@@ -366,20 +400,34 @@ def rank(
     rtol: float | None = None,
 ) -> Array:
     tensor = _require_tensor_map(tensor, "rank")
-    atol_value = _nonnegative_float(atol, "atol")
-    if atol_value is None:
-        raise TypeError("atol must be a non-negative float")
-    rtol_value = _nonnegative_float(rtol, "rtol")
-    values = svd_vals(tensor)
-    cutoff = _rank_cutoff(tensor, values, atol_value, rtol_value)
-    total = jnp.asarray(0, dtype=jnp.int32)
-    for sector, block in values.blocks():
-        weight = values.sector_type.quantum_dim(sector)
-        total = total + weight * jnp.sum(block > cutoff).astype(total.dtype)
+    atol_value = nonnegative_tolerance(atol, "atol")
+    rtol_value = None if rtol is None else nonnegative_tolerance(rtol, "rtol")
+    values, largest = _svd_vals(tensor, None)
+    cutoff = _rank_cutoff(largest, values, atol_value, rtol_value)
+    weighted_blocks = [
+        (values.sector_type.quantum_dim(sector), block) for sector, block in values.blocks()
+    ]
+    bound = sum(weight * block.size for weight, block in weighted_blocks)
+    dtype = jnp.int32
+    if bound > jnp.iinfo(jnp.int32).max:
+        if bound > jnp.iinfo(jnp.int64).max:
+            raise OverflowError("rank upper bound exceeds int64")
+        if not jax.enable_x64.value:
+            raise OverflowError("rank upper bound exceeds int32; enable JAX x64")
+        dtype = jnp.int64
+    total = jnp.asarray(0, dtype=dtype)
+    for weight, block in weighted_blocks:
+        total = total + weight * jnp.sum(block > cutoff, dtype=dtype)
     return total
 
 
 def cond(tensor: TensorMap, p: float | None = 2) -> Array:
+    """Return the largest-to-smallest ratio over the compact sector spectra.
+
+    An empty spectrum or a zero minimum gives infinity. Structural zeros
+    absent from svd_vals are not counted, so a finite ratio does not imply
+    that the full map has maximal rank.
+    """
     tensor = _require_tensor_map(tensor, "cond")
     if not _is_two_norm(p):
         raise NotImplementedError("cond() currently supports only p=2 or p=None")
@@ -387,7 +435,7 @@ def cond(tensor: TensorMap, p: float | None = 2) -> Array:
     values = svd_vals(tensor)
     data = values.storage.data
     if data.size == 0:
-        return jnp.asarray(jnp.inf, dtype=jnp.result_type(tensor.storage.data, 0.0))
+        return jnp.asarray(jnp.inf, dtype=data.dtype)
 
     largest = jnp.max(data)
     smallest = jnp.min(data)
@@ -404,55 +452,40 @@ def svd_trunc(
     trunc: object | None = None,
     algorithm=None,
 ) -> tuple[TensorMap, DiagonalTensorMap, TensorMap, Array]:
-    trunc = notrunc() if trunc is None else _ensure_strategy(trunc)
+    if trunc is not None:
+        trunc = _ensure_strategy(trunc)
+    if trunc is None or isinstance(trunc, NoTruncation):
+        u, s, vh = svd_compact(tensor, algorithm=algorithm)
+        return u, s, vh, jnp.zeros((), dtype=s.dtype)
 
-    u, s, vh = svd_compact(tensor, algorithm=algorithm)
+    # Only the spectrum needs packing before the retained indices are known.
+    u_parts, s_parts, vh_parts, s = _compact_svd_parts(tensor, algorithm)
     values = s.diag()
-    keep = _find_truncated_indices(values, trunc)
-    error = _truncation_error(values, keep)
+    entries = _entries(values)
+    keep = _find_truncated_indices(values, trunc, entries)
+    error = _truncation_error(values, keep, entries)
 
-    sector_dims = tuple(
-        (sector, len(indices))
-        for sector, _dim in values.sectors
-        if (indices := keep.get(sector, ()))
-    )
-    bond = _native.make_space(values.sector_type, sector_dims, False)
-    u_space = hom(tensor.space.codomain, (bond,))
-    vh_space = hom((bond,), tensor.space.domain)
+    # A custom ranking can permute even a full spectrum.
+    sectors = s.index_space.sectors
+    if all(keep[sector] == tuple(range(dim)) for sector, dim in sectors):
+        return (*_pack_compact_svd(tensor, u_parts, s, vh_parts), error)
 
-    u_blocks: dict[tuple[int, ...], Array] = {}
-    s_blocks: dict[tuple[int, ...], Array] = {}
-    vh_blocks: dict[tuple[int, ...], Array] = {}
-    for sector, _dim in bond.sectors:
-        indices = jnp.asarray(keep[sector], dtype=jnp.int32)
-        u_blocks[sector] = jnp.take(u.block(sector), indices, axis=1)
-        s_blocks[sector] = jnp.take(values.block(sector), indices, axis=0)
-        vh_blocks[sector] = jnp.take(vh.block(sector), indices, axis=0)
+    left: list[Array] = []
+    spectrum: list[Array] = []
+    right: list[Array] = []
+    for (sector, _), u_block, s_block, vh_block in zip(
+        sectors, u_parts, s_parts, vh_parts, strict=True,
+    ):
+        if not keep[sector]:
+            continue
+        indices = _selection(keep[sector])
+        left.append(_take_selected(u_block, indices, axis=1))
+        spectrum.append(_take_selected(s_block, indices, axis=0))
+        right.append(_take_selected(vh_block, indices, axis=0))
 
-    tensor_dtype = jnp.asarray(tensor.storage.data).dtype
-    singular_dtype = jnp.asarray(s.storage.data).dtype
-    return (
-        TensorMap(
-            u_space,
-            pack_blocks(u_space, u_blocks, dtype=tensor_dtype),
-        ),
-        DiagonalTensorMap(
-            bond,
-            _packed_sector_values(bond, s_blocks, dtype=singular_dtype),
-        ),
-        TensorMap(
-            vh_space,
-            pack_blocks(vh_space, vh_blocks, dtype=tensor_dtype),
-        ),
-        error,
-    )
-
-
-def _require_tensor_map(tensor: object, function_name: str) -> TensorMap:
-    if not isinstance(tensor, TensorMap):
-        raise TypeError(f"{function_name}() requires a TensorMap")
-    _require_unbatched_storage(tensor.storage.data, function_name)
-    return tensor
+    bond = _truncated_bond(values, keep)
+    diagonal = DiagonalTensorMap(bond, _pack_runs(spectrum, s.dtype))
+    return (*_pack_compact_svd(tensor, left, diagonal, right), error)
 
 
 def _compact_bond(tensor: TensorMap) -> _native.ElementarySpace:
@@ -460,70 +493,6 @@ def _compact_bond(tensor: TensorMap) -> _native.ElementarySpace:
         fuse(tensor.space.codomain),
         fuse(tensor.space.domain),
     )
-
-
-def _singular_value_blocks(
-    tensor: TensorMap, *, algorithm=None,
-) -> tuple[
-    list[tuple[tuple[int, ...], int]],
-    dict[tuple[int, ...], Array],
-    jnp.dtype,
-]:
-    sector_ranks: list[tuple[tuple[int, ...], int]] = []
-    s_blocks: dict[tuple[int, ...], Array] = {}
-    singular_dtype = jnp.real(jnp.asarray(tensor.storage.data)).dtype
-
-    for coupled, block in tensor.blocks():
-        s_block = matrix_svd(block, compute_uv=False, algorithm=algorithm)
-        rank = int(s_block.shape[0])
-        singular_dtype = s_block.dtype
-        if rank > 0:
-            sector_ranks.append((coupled, rank))
-            s_blocks[coupled] = s_block
-
-    return sector_ranks, s_blocks, singular_dtype
-
-
-def _compact_svd_blocks(
-    tensor: TensorMap, *,
-    algorithm: str | Callable[[Array], tuple[Array, Array, Array]] | None = None,
-) -> tuple[
-    list[tuple[tuple[int, ...], int]],
-    dict[tuple[int, ...], Array],
-    dict[tuple[int, ...], Array],
-    dict[tuple[int, ...], Array],
-    jnp.dtype,
-    jnp.dtype,
-]:
-    sector_ranks: list[tuple[tuple[int, ...], int]] = []
-    u_blocks: dict[tuple[int, ...], Array] = {}
-    s_blocks: dict[tuple[int, ...], Array] = {}
-    vh_blocks: dict[tuple[int, ...], Array] = {}
-    tensor_dtype = jnp.asarray(tensor.storage.data).dtype
-    singular_dtype = jnp.real(jnp.asarray(tensor.storage.data)).dtype
-
-    for coupled, block in tensor.blocks():
-        if callable(algorithm):
-            u_block, s_block, vh_block = algorithm(block)
-            rank = min(block.shape)
-            if (u_block.shape != (block.shape[0], rank)
-                    or s_block.shape != (rank,)
-                    or vh_block.shape != (rank, block.shape[1])):
-                raise ValueError('compact SVD callable returned invalid shapes')
-            if (u_block.dtype != block.dtype or vh_block.dtype != block.dtype
-                    or s_block.dtype != block.real.dtype):
-                raise TypeError('compact SVD callable must preserve matrix and real singular-value dtypes')
-        else:
-            u_block, s_block, vh_block = matrix_svd(block, algorithm=algorithm)
-            rank = int(s_block.shape[0])
-        singular_dtype = s_block.dtype
-        if rank > 0:
-            sector_ranks.append((coupled, rank))
-            u_blocks[coupled] = u_block
-            s_blocks[coupled] = s_block
-            vh_blocks[coupled] = vh_block
-
-    return sector_ranks, u_blocks, s_blocks, vh_blocks, tensor_dtype, singular_dtype
 
 
 def _full_svd_blocks(
@@ -538,8 +507,8 @@ def _full_svd_blocks(
     u_blocks: dict[tuple[int, ...], Array] = {}
     s_blocks: dict[tuple[int, ...], Array] = {}
     vh_blocks: dict[tuple[int, ...], Array] = {}
-    tensor_dtype = jnp.asarray(tensor.storage.data).dtype
-    singular_dtype = jnp.real(jnp.asarray(tensor.storage.data)).dtype
+    tensor_dtype = _linalg_dtype(tensor.dtype)
+    singular_dtype = jnp.real(jnp.zeros((), dtype=tensor_dtype)).dtype
 
     for coupled, block in tensor.blocks():
         u_block, s_values, vh_block = matrix_svd(block, full_matrices=True, algorithm=algorithm)
@@ -558,37 +527,22 @@ def _diagonal_block(row_dim: int, col_dim: int, values: Array) -> Array:
 
 
 def _rank_cutoff(
-    tensor: TensorMap,
+    largest: int,
     values: SectorVector,
     atol: float,
     rtol: float | None,
 ) -> Array:
     data = values.storage.data
     if data.size == 0:
-        return jnp.asarray(atol, dtype=jnp.result_type(tensor.storage.data, 0.0))
+        return jnp.asarray(atol, dtype=data.dtype)
 
     singular_dtype = data.dtype
-    default_rtol = _largest_block_dim(tensor) * jnp.finfo(singular_dtype).eps
+    default_rtol = largest * jnp.finfo(singular_dtype).eps
     rtol_value = default_rtol if rtol is None else rtol
     return jnp.maximum(
         jnp.asarray(atol, dtype=singular_dtype),
         jnp.asarray(rtol_value, dtype=singular_dtype) * jnp.max(data),
     )
-
-
-def _largest_block_dim(tensor: TensorMap) -> int:
-    return max((max(block.shape) for _coupled, block in tensor.blocks()), default=0)
-
-
-def _nonnegative_float(value: float | None, argument_name: str) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise TypeError(f"{argument_name} must be a non-negative float")
-    result = float(value)
-    if result < 0:
-        raise ValueError(f"{argument_name} must be non-negative")
-    return result
 
 
 def _is_two_norm(p: float | None) -> bool:

@@ -17,7 +17,8 @@ from ..structure.spaces import (
     is_monomorphic,
     storage_dim,
 )
-from ._orthogonal import positive_qr
+from ._blocks import _matrix_runs, _pack_runs
+from ._orthogonal import _QR_MAX_BATCHED_BLOCK_SIZE, positive_qr
 from .tensor_map import TensorMap, from_blocks
 
 _TensorSpace = _native.ElementarySpace | _native.ProductSpace
@@ -116,10 +117,9 @@ def random_isometry(
 
     target = hom(codomain_product, domain_product)
     sample = random_normal(key, target, dtype=dtype)
-    q_blocks = (
-        (coupled, positive_qr(block)[0]) for coupled, block in sample.blocks()
-    )
-    return from_blocks(target, q_blocks, dtype=sample.dtype)
+    # Each block is tall or square, so reduced Q preserves the packed layout.
+    runs = _matrix_runs(sample, max_block_size=_QR_MAX_BATCHED_BLOCK_SIZE)
+    return TensorMap(target, _pack_runs([positive_qr(block)[0] for block in runs], sample.dtype))
 
 
 def _as_product_space(
