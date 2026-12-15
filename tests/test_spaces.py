@@ -28,6 +28,7 @@ from tensor0 import (
     is_epimorphic,
     is_isomorphic,
     is_monomorphic,
+    reduced_dim,
     sector_spec,
     space,
     supremum,
@@ -68,6 +69,9 @@ def test_su2_reverse_search_keeps_valid_prefix_but_forward_fusion_must_fit(spec)
     prefix, half, target = map(factor, (2**63 - 2, 1, 2**63 - 1))
     h = hom((prefix, half), (target,))
     assert len(_native.build_sectorstructure(h).fusiontree_pairs) == 1
+    for factors in ((half, prefix), (factor(0), half, prefix)):
+        swapped = hom(factors, (target,))
+        assert len(_native.build_sectorstructure(swapped).fusiontree_pairs) == 1
     invalid = hom((target, half), (prefix,))
     with pytest.raises(ValueError, match="fusion"):
         fuse(invalid.codomain)
@@ -84,6 +88,9 @@ def test_dimension_overflow_and_zero_factors():
         assert dim(fuse(product)) == 0
     with pytest.raises(OverflowError, match="dimension"):
         dim(hom((large, large), ()).codomain)
+    many = space(U1Irrep, {0: 2**63 - 1, 1: 2**63 - 1, 2: 2})
+    with pytest.raises(OverflowError, match="reduced dimension"):
+        reduced_dim(many)
     oversized = space(SU2Irrep, {2**63 - 1: 2})
     with pytest.raises(OverflowError, match="dimension"):
         dim(oversized)

@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use crate::error::{Result, Tensor0Error};
 use crate::fusion_tree::FusionTree;
 use crate::sector::{checked_fusion_outputs, FusionStyle, Sector};
@@ -201,19 +199,7 @@ impl<I: Sector> ProductSectorSupport<I> {
                 blocksectors.sort();
                 blocksectors
             }
-            _ => {
-                let mut reachable = BTreeSet::from([I::unit()]);
-                for factor in &self.sectors {
-                    let mut next = BTreeSet::new();
-                    for prefix in &reachable {
-                        for sector in factor {
-                            next.extend(checked_fusion_outputs(prefix, sector)?);
-                        }
-                    }
-                    reachable = next;
-                }
-                reachable.into_iter().collect()
-            }
+            _ => crate::sector::reachable_sectors(self.sectors.iter().map(Vec::as_slice))?,
         })
     }
 
@@ -288,10 +274,11 @@ where
             let last_index = arity - 1;
             for sector in &sectors[last_index] {
                 uncoupled_rev.push(sector.clone());
-                for prefix_target in target.fusion_outputs(&sector.dual()) {
+                let prefix = sectors[..last_index].iter().map(Vec::as_slice);
+                crate::sector::visit_prefix_candidates(target, sector, prefix, |prefix_target| {
                     let multiplicity = I::n_symbol(&prefix_target, sector, target);
                     if multiplicity == 0 {
-                        continue;
+                        return Ok(());
                     }
                     if multiplicity > 1 {
                         return Err(Tensor0Error::Message(
@@ -313,7 +300,8 @@ where
                     if arity > 2 {
                         innerlines_rev.pop();
                     }
-                }
+                    Ok(())
+                })?;
                 uncoupled_rev.pop();
             }
         }

@@ -148,15 +148,14 @@ impl<I: Sector> GradedSpace<I> {
     }
 
     pub fn reduced_dim(&self) -> usize {
+        self.checked_reduced_dim()
+            .expect("graded space reduced dimension overflowed")
+    }
+
+    pub fn checked_reduced_dim(&self) -> Option<usize> {
         self.sector_dims
             .iter()
-            .map(|(_, dim)| *dim)
-            .try_fold(0usize, |total, dim| {
-                total
-                    .checked_add(dim)
-                    .ok_or("graded space reduced dimension overflowed")
-            })
-            .expect("graded space reduced dimension overflowed")
+            .try_fold(0usize, |total, (_, dim)| total.checked_add(*dim))
     }
 
     pub fn dim(&self) -> usize {

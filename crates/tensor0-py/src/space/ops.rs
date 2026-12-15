@@ -132,8 +132,9 @@ pub(crate) fn dim(space: &Bound<'_, PyAny>) -> PyResult<usize> {
 }
 
 #[pyfunction]
-pub(crate) fn reduced_dim(space: PyRef<'_, PyElementarySpace>) -> usize {
+pub(crate) fn reduced_dim(space: PyRef<'_, PyElementarySpace>) -> PyResult<usize> {
     elementary_reduced_dim(&space.inner)
+        .ok_or_else(|| PyOverflowError::new_err("graded space reduced dimension overflowed"))
 }
 
 #[pyfunction(signature = (sector_spec, is_dual=false))]
@@ -211,20 +212,20 @@ fn elementary_dim(space: &GradedSpaceInner) -> Option<usize> {
     }
 }
 
-fn elementary_reduced_dim(space: &GradedSpaceInner) -> usize {
+fn elementary_reduced_dim(space: &GradedSpaceInner) -> Option<usize> {
     match space {
-        GradedSpaceInner::Trivial(space) => space.reduced_dim(),
-        GradedSpaceInner::U1Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::SU2Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::FermionParity(space) => space.reduced_dim(),
-        GradedSpaceInner::Z2Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::Z3Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::Z4Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::U1IrrepFermionParity(space) => space.reduced_dim(),
-        GradedSpaceInner::FermionParityU1Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::U1SU2Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::FermionParitySU2Irrep(space) => space.reduced_dim(),
-        GradedSpaceInner::FermionParityU1SU2Irrep(space) => space.reduced_dim(),
+        GradedSpaceInner::Trivial(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::U1Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::SU2Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::FermionParity(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::Z2Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::Z3Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::Z4Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::U1IrrepFermionParity(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::FermionParityU1Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::U1SU2Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::FermionParitySU2Irrep(space) => space.checked_reduced_dim(),
+        GradedSpaceInner::FermionParityU1SU2Irrep(space) => space.checked_reduced_dim(),
     }
 }
 

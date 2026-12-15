@@ -58,7 +58,7 @@ def _weighted_norm(data: Array, blocks: tuple[tuple[slice, int], ...], p: float)
     else:
         total = jnp.zeros((), dtype=terms.dtype)
         for interval, weight in blocks:
-            total = total + weight * jnp.sum(terms[interval])
+            total = total + jnp.asarray(weight, dtype=terms.dtype) * jnp.sum(terms[interval])
     return (scale * total ** (1.0 / p)).astype(result_dtype)
 
 

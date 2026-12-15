@@ -65,6 +65,10 @@ impl Sector for SU2Irrep {
         self.spin2 as usize + 1
     }
 
+    fn twist(&self) -> f64 {
+        1.0
+    }
+
     fn fusion_style() -> FusionStyle {
         FusionStyle::SimpleFusion
     }

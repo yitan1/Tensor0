@@ -472,6 +472,8 @@ class TensorMap:
         accumulator = _accumulation_dtype(dtype)
         total = jnp.asarray(0, dtype=accumulator or dtype)
         for interval, weight in blocks:
+            if jnp.issubdtype(total.dtype, jnp.inexact):
+                weight = jnp.asarray(weight, dtype=total.dtype)
             total = total + weight * jnp.vdot(
                 left_data[interval], right_data[interval], preferred_element_type=accumulator,
             )
@@ -532,6 +534,8 @@ class TensorMap:
         sector_type = self.space.sector_spec
         for coupled, block in self.blocks():
             weight = sector_type.quantum_dim(coupled)
+            if jnp.issubdtype(total.dtype, jnp.inexact):
+                weight = jnp.asarray(weight, dtype=total.dtype)
             total = total + weight * jnp.trace(block, dtype=accumulator)
         return total.astype(data.dtype) if accumulator is not None else total
 

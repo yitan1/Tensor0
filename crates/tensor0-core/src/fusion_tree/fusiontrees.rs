@@ -325,14 +325,15 @@ pub(crate) fn enumerate_fusion_trees<I: Sector>(
                     return Ok(());
                 }
                 let last = &legs[legs.len() - 1];
-                for inner in target.fusion_outputs(&last.dual()) {
+                let prefix = legs[..legs.len() - 1].iter().map(std::slice::from_ref);
+                crate::sector::visit_prefix_candidates(target, last, prefix, |inner| {
                     if allowed(I::n_symbol(&inner, last, target))? {
                         path.push(inner.clone());
                         visit(&legs[..legs.len() - 1], &inner, path, emit)?;
                         path.pop();
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             }
 
             let mut trees = Vec::new();
@@ -652,6 +653,13 @@ mod tests {
             trees,
             vec![FusionTree::new(uncoupled, u1(0), vec![false, false], vec![], vec![0],).unwrap()]
         );
+    }
+
+    #[test]
+    fn enumerate_large_last_spin_uses_the_reachable_prefix() {
+        let large = su2(i64::MAX);
+        let trees = enumerate_fusion_trees(&[su2(0), su2(0), large], &[false; 3], &large).unwrap();
+        assert_eq!(trees.len(), 1);
     }
 
     #[test]

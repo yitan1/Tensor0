@@ -259,6 +259,8 @@ fn primitive_sector_types_expose_expected_metadata() {
 
 #[test]
 fn su2_reverse_candidates_keep_representable_channels_at_the_limit() {
+    assert_eq!(su2(4).twist(), 1.0);
+    assert_eq!(su2(i64::MAX).twist(), 1.0);
     let max = su2(i64::MAX);
     let prefix = su2(i64::MAX - 1);
     assert_eq!(max.fusion_outputs(&su2(1)).collect::<Vec<_>>(), [prefix]);

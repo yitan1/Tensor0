@@ -52,6 +52,23 @@ from tests.cases import (
 from tests.stride.support.availability import check_cuda_rejection
 
 
+def test_su2_flip_preserves_integer_storage():
+    s = space(SU2Irrep, {4: 1})
+    tensor = TensorMap(hom((s,), (s,)), jnp.ones(1, dtype=jnp.int32))
+    if check_cuda_rejection(tensor.storage.data, lambda: tensor.flip((1,))):
+        return
+    assert tensor.flip((1,)).dtype == jnp.int32
+
+
+def test_large_quantum_dimension_in_float_metrics():
+    s = space(SU2Irrep, {2**63 - 1: 1})
+    tensor = TensorMap(hom((s,), (s,)), jnp.ones(1, dtype=jnp.float32))
+    weight = jnp.asarray(2.0**63, dtype=jnp.float32)
+    assert_allclose(tensor.norm(), jnp.sqrt(weight))
+    assert_allclose(tensor.inner(tensor), weight)
+    assert_allclose(tensor.tr(), weight)
+
+
 def _u1_hom():
     v = space(U1Irrep, {0: 2, 1: 3})
     return hom((v,), (v,))
