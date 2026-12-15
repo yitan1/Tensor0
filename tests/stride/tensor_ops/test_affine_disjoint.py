@@ -1,13 +1,14 @@
 """Independent affine read/write proofs under AD and batching."""
 
 from types import SimpleNamespace
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tensor0 import SU2Irrep, hom, space
+from tensor0 import SU2Irrep, _native, hom, space
 from tensor0.structure import get_degeneracystructure
 from tensor0._stride._jax import accumulation_p
 from tensor0._stride._layout import AffineRecord
@@ -74,6 +75,48 @@ def test_tree_producer_proofs_follow_selections(kind):
         assert hints(equations[0]) == expected
 
 
+@pytest.mark.parametrize('direct', [False, True])
+@pytest.mark.parametrize('repeated', [False, True])
+def test_grouped_pack_unpack_transpose_proofs(direct, repeated):
+    factor = space(SU2Irrep, {0: 2, 1: 2, 2: 2})
+    layout = get_degeneracystructure(hom((factor,), (factor,)))
+    groups = (SimpleNamespace(src_indices=(0, 0 if repeated else 1), dst_indices=(1, 0),
+                              transform=np.array([[1, 2], [3, -1]])),)
+    if direct:
+        groups += (SimpleNamespace(src_indices=(2,), dst_indices=(2,), transform=np.array([[-1]])),)
+
+    def run(x):
+        return _strided_grouped_transform(
+            x, layout, layout, x.dtype, (1, 0), cast(tuple[_native.GenericTransformData, ...], groups),
+        )
+
+    def reference(x):
+        a, b, c = x.reshape(3, 2, 2)
+        if repeated:
+            b = a
+        return jnp.stack(((3 * a - b).T, (a + 2 * b).T, -c.T if direct else jnp.zeros_like(c))).reshape(-1)
+
+    def gradient(op, x):
+        return jax.grad(lambda v: jnp.sum(op(v) ** 2))(x)
+
+    x = jnp.arange(24, dtype=jnp.float32).reshape(2, 12)
+    reverse = jax.vmap(lambda v: gradient(run, v))
+    equations = accumulation_equations(reverse, x)
+    # The arena is always read once; only unique native selections prove pack reads.
+    maps = [eq for eq in equations if len(eq.params['records']) == 2]
+    assert [hints(eq)[1] for eq in maps] == [True, not repeated]
+    for dtype in (jnp.float16, jnp.bfloat16):
+        low = accumulation_equations(reverse, x.astype(dtype))
+        accumulators = [eq.params['dtype'] for eq in low if len(eq.params['records']) == 2]
+        assert accumulators == [dtype, jnp.float32 if repeated else dtype]
+    if native_available():
+        expected = jax.vmap(lambda v: gradient(reference, v))
+        np.testing.assert_array_equal(jax.jit(reverse)(x), expected(x))
+        tangent = jnp.ones_like(x)
+        np.testing.assert_array_equal(jax.jvp(reverse, (x,), (tangent,))[1],
+                                      jax.jvp(expected, (x,), (tangent,))[1])
+
+
 def test_raw_source_proof_defaults_to_false():
     source, factor = jnp.arange(4, dtype=jnp.float32), jnp.float32(1.25)
     forward = accumulation_equations(
@@ -105,6 +148,46 @@ def affine(source, factor, sources, destinations, **proof):
         permutation=(), output_size=8, result_dtype=source.dtype,
         shape_error='unexpected shape', **proof,
     )
+
+
+def test_static_units_keep_accumulation_and_dynamic_record_indices():
+    source = jnp.array([-0., 3.], dtype=jnp.float32)
+    factor_space = space(SU2Irrep, {0: 1, 1: 1})
+    blocks = get_degeneracystructure(hom((factor_space,), (factor_space,))).subblockstructure
+
+    def run(x, factor):
+        return _strided_affine_transform(
+            x, source_subblocks=blocks, destination_subblocks=blocks,
+            entries=((0, 0, 1.0), (1, 1, factor)), permutation=(), output_size=2,
+            result_dtype=x.dtype, shape_error='unexpected shape')
+
+    static = lambda x: run(x, 1.0)
+    equation, = accumulation_equations(static, source)
+    assert equation.params['coefficient_records'] == ()
+    mixed, = accumulation_equations(run, source, jnp.float32(1))
+    assert mixed.params['coefficient_records'] == (1,)
+    if native_available():
+        assert not np.signbit(jax.jit(static)(source)[0])
+        np.testing.assert_array_equal(jax.jit(run)(source, jnp.float32(-2)), [0., -6.])
+        np.testing.assert_array_equal(jax.grad(lambda a: run(source, a).sum())(jnp.float32(1)), 3.)
+
+
+def test_implicit_unit_coefficients_accumulate_repeated_destinations():
+    factor = space(SU2Irrep, {0: 1, 1: 1})
+    blocks = get_degeneracystructure(hom((factor,), (factor,))).subblockstructure
+
+    def operation(data):
+        return _strided_affine_transform(
+            data, source_subblocks=blocks, destination_subblocks=blocks[:1],
+            entries=((0, 0, None), (1, 0, None)), permutation=(), output_size=1,
+            result_dtype=data.dtype, shape_error='unexpected shape')
+
+    source = jnp.array([2., 3.], dtype=jnp.float32)
+    equations = accumulation_equations(operation, source)
+    assert len(equations) == 1 and not hints(equations[0])[1]
+    if native_available():
+        np.testing.assert_array_equal(jax.jit(operation)(source), [5.])
+        np.testing.assert_array_equal(jax.grad(lambda x: operation(x).sum())(source), [1., 1.])
 
 
 def test_arbitrary_subblock_inputs_default_to_no_source_proof():

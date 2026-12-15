@@ -11,7 +11,7 @@ from tensor0 import SU2Irrep, hom, space
 from tensor0._stride import StridedView, add, materialize, scale
 from tensor0.structure import get_degeneracystructure
 
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import native_available, stride_backend
 from tests.stride.support.oracles.materialize import _view, reference_materialize
 
 
@@ -84,7 +84,7 @@ def test_real_subblock_updates_jit_vmap_and_ad(subblock_case, operation):
     np.testing.assert_array_equal(operand, original_operand)
     text = jax.jit(native).lower(storage, operand).as_text().lower()
     assert text.count("custom_call") == 1
-    assert "tensor0_stride_update_f32_cpu_v1" in text
+    assert f"tensor0_stride_update_f32_{stride_backend(storage)}_v1" in text
     assert "gather" not in text and "scatter" not in text
 
     storage_direction = jnp.linspace(1, -2, storage_size, dtype=jnp.float32)

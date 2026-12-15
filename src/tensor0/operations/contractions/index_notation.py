@@ -4,15 +4,17 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import TypeAlias, cast
 
+import jax.numpy as jnp
+
 from ... import _native
 from ...tensor.storage import _require_unbatched_storage
 from ...tensor.tensor_map import TensorMap
-from .primitives import tensorcontract, tensortrace
+from ..transforms import permute
+from .primitives import _BOSONIC_LAYOUT_SECTORS, tensorcontract, tensortrace
 
 _Label: TypeAlias = str | int
 _LabelGroups: TypeAlias = tuple[tuple[_Label, ...], tuple[_Label, ...]]
 _StringLabelGroups: TypeAlias = tuple[tuple[str, ...], tuple[str, ...]]
-_Occurrence: TypeAlias = tuple[int, int, _native.ElementarySpace]
 _LeafIds: TypeAlias = tuple[int, ...]
 _TraceAxes: TypeAlias = tuple[tuple[int, ...], tuple[int, ...]]
 _MetadataNode: TypeAlias = tuple[_LeafIds, _LabelGroups]
@@ -28,6 +30,12 @@ class _IndexedTensor:
     tensor: TensorMap
     labels: tuple[_Label, ...]
     conjugate: bool
+
+    @property
+    def axis_groups(self) -> _TraceAxes:
+        # Adjoint swaps the partitions but keeps parent axes within each group.
+        groups = (self.tensor.codomainind, self.tensor.domainind)
+        return (groups[1], groups[0]) if self.conjugate else groups
 
 
 @dataclass(frozen=True)
@@ -149,18 +157,8 @@ def _contract_network(
 ) -> TensorMap:
     for operand in operands:
         _require_unbatched_storage(operand.tensor.storage.data, "contract()/ncon()")
-    operand_label_groups = _validate_network(
-        operands,
-        output_labels,
-    )
-    trace_plans = tuple(
-        _build_trace_plan(operand.tensor, labels, operand.conjugate)
-        for operand, labels in zip(
-            operands,
-            operand_label_groups,
-            strict=True,
-        )
-    )
+    _validate_network(operands, output_labels)
+    trace_plans = tuple(_build_trace_plan(operand) for operand in operands)
     planning_nodes: tuple[_MetadataNode, ...] = tuple(
         ((position,), plan.open_labels)
         for position, plan in enumerate(trace_plans)
@@ -174,42 +172,14 @@ def _contract_network(
     # intermediate can be written in its sole consumer's matrix orientation.
     # Trivial uses dense contraction; fermionic braiding/twists keep the
     # established orientation rather than assuming ordinary interchange.
-    targets: dict[_LeafIds, _LabelGroups] = {}
-    if operands[0].tensor.space.sector_spec in (
-        _native.U1Irrep,
-        _native.Z2Irrep,
-        _native.Z3Irrep,
-        _native.Z4Irrep,
-        _native.SU2Irrep,
-        _native.U1SU2Irrep,
-    ):
-        parent: dict[_LeafIds, tuple[_LeafIds, bool]] = {}
+    parent: dict[_LeafIds, tuple[_LeafIds, bool]] = {}
+    plan_layouts = bool(steps) and (
+        operands[0].tensor.space.sector_spec in _BOSONIC_LAYOUT_SECTORS
+    )
+    if plan_layouts:
         for left_ids, right_ids in steps:
             parent[left_ids] = (right_ids, True)
             parent[right_ids] = (left_ids, False)
-        planned: dict[_LeafIds, _LabelGroups] = dict(planning_nodes)
-        leaf_labels = tuple(set(_flatten_labels(plan.open_labels)) for plan in trace_plans)
-        for left_ids, right_ids in steps:
-            left_labels = planned.pop(left_ids)
-            right_labels = planned.pop(right_ids)
-            _, next_labels = _merge_labels(left_labels, right_labels)
-            merged_ids = _merge_leaf_ids(left_ids, right_ids)
-            if merged_ids in parent:
-                sibling, is_left = parent[merged_ids]
-                sibling_labels = set().union(*(leaf_labels[i] for i in sibling))
-                flat = _flatten_labels(next_labels)
-                shared = set(flat) & sibling_labels
-                if shared:
-                    open_labels = tuple(label for label in flat if label not in shared)
-                    contracted = tuple(label for label in flat if label in shared)
-                    target = (
-                        (open_labels, contracted) if is_left
-                        else (contracted, open_labels)
-                    )
-                    if target != next_labels:
-                        targets[merged_ids] = target
-                        next_labels = target
-            planned[merged_ids] = next_labels
 
     active_values: dict[_LeafIds, _NodeValue] = {}
     for position, (operand, plan) in enumerate(
@@ -217,23 +187,10 @@ def _contract_network(
     ):
         # The primitive accepts parent axes even when its conjugate flag exposes
         # adjoint-visible spaces. Keep labels in the trace plan's logical order.
-        defer = (
-            bool(steps)
-            and operand.conjugate
-            and not plan.trace_axes[0]
-            and operand.tensor.space.sector_spec in (
-                _native.U1Irrep,
-                _native.Z2Irrep,
-                _native.Z3Irrep,
-                _native.Z4Irrep,
-                _native.SU2Irrep,
-                _native.U1SU2Irrep,
-            )
-        )
-        if defer:
+        if not plan.trace_axes[0] and (not operand.conjugate or plan_layouts):
             active_values[(position,)] = _NodeValue(
                 operand.tensor, plan.open_labels,
-                plan.output_axes[0] + plan.output_axes[1], True,
+                plan.output_axes[0] + plan.output_axes[1], operand.conjugate,
             )
         else:
             tensor = tensortrace(
@@ -250,33 +207,44 @@ def _contract_network(
         left = active_values.pop(left_ids)
         right = active_values.pop(right_ids)
         merged_ids = _merge_leaf_ids(left_ids, right_ids)
-        active_values[merged_ids] = _contract_values(
-            left, right, targets.get(merged_ids),
-        )
+        target = None
+        if merged_ids in parent:
+            sibling, is_left = parent[merged_ids]
+            sibling_labels = {
+                label for i in sibling for label in _flatten_labels(trace_plans[i].open_labels)
+            }
+            target = _open_labels(left.labels, right.labels)
+            flat = _flatten_labels(target)
+            contracted = tuple(label for label in flat if label in sibling_labels)
+            if contracted:
+                remaining = tuple(label for label in flat if label not in sibling_labels)
+                target = (remaining, contracted) if is_left else (contracted, remaining)
+        elif plan_layouts and any(output_labels) and all(
+            operand.tensor.dtype in (jnp.float32, jnp.float64, jnp.complex64, jnp.complex128)
+            for operand in operands
+        ):
+            # Moving a tree transform before matmul can promote narrow inputs.
+            target = output_labels
+        active_values[merged_ids] = _contract_values(left, right, target)
 
     result_node = next(iter(active_values.values()))
-    result, result_labels = result_node.tensor, result_node.labels
-    flattened_result = result_labels[0] + result_labels[1]
+    if result_node.labels == output_labels:
+        return result_node.tensor
     result_positions = {
-        label: axis for axis, label in enumerate(flattened_result)
+        label: axis for axis, label in enumerate(_flatten_labels(result_node.labels))
     }
-    return tensortrace(
-        result,
-        axes=((), ()),
-        output=(
+    return permute(
+        result_node.tensor,
+        (
             tuple(result_positions[label] for label in output_labels[0]),
             tuple(result_positions[label] for label in output_labels[1]),
         ),
     )
 
 
-def _build_trace_plan(
-    tensor: TensorMap,
-    labels: _LabelGroups,
-    conjugate: bool,
-) -> _TracePlan:
+def _build_trace_plan(operand: _IndexedTensor) -> _TracePlan:
     """Plan local self-traces and the effective order of open labels."""
-    flattened = labels[0] + labels[1]
+    flattened = operand.labels
     local_positions: dict[_Label, list[int]] = defaultdict(list)
     for axis, label in enumerate(flattened):
         local_positions[label].append(axis)
@@ -290,30 +258,10 @@ def _build_trace_plan(
         tuple(pair[1] for pair in pairs),
     )
     traced_axes = {axis for pair in pairs for axis in pair}
-    effective_axes = tuple(
-        sorted(
-            _effective_axis(tensor.space, axis, conjugate)
-            for axis in range(tensor.numind)
-            if axis not in traced_axes
-        )
-    )
-    original_by_effective = {
-        _effective_axis(tensor.space, axis, conjugate): axis
-        for axis in range(tensor.numind)
-        if axis not in traced_axes
-    }
-    effective_numout = tensor.numin if conjugate else tensor.numout
+    rows, columns = operand.axis_groups
     output_axes = (
-        tuple(
-            original_by_effective[axis]
-            for axis in effective_axes
-            if axis < effective_numout
-        ),
-        tuple(
-            original_by_effective[axis]
-            for axis in effective_axes
-            if axis >= effective_numout
-        ),
+        tuple(axis for axis in rows if axis not in traced_axes),
+        tuple(axis for axis in columns if axis not in traced_axes),
     )
     open_labels = (
         tuple(flattened[axis] for axis in output_axes[0]),
@@ -347,62 +295,39 @@ def _ordered_steps(
     order: tuple[_Label, ...],
 ) -> tuple[_ContractionStep, ...]:
     """Plan contractions, consuming every label shared by each chosen pair."""
-    state = {leaf_ids: labels for leaf_ids, labels in nodes}
-    active_labels = {
-        label
-        for _leaf_ids, labels in nodes
-        for label in _flatten_labels(labels)
-    }
-    remaining = [label for label in order if label in active_labels]
+    # Only membership matters here. Every surviving label occurs at most twice.
+    state = {ids: set(_flatten_labels(labels)) for ids, labels in nodes}
+    active_labels = set().union(*state.values())
     steps: list[_ContractionStep] = []
 
-    while remaining:
-        label = remaining[0]
-        matching = tuple(
-            leaf_ids for leaf_ids, labels in sorted(state.items())
-            if label in _flatten_labels(labels)
+    for label in order:
+        # Self-traces and labels consumed by an earlier pair are already gone.
+        if label not in active_labels:
+            continue
+        left_ids, right_ids = sorted(
+            leaf_ids for leaf_ids, labels in state.items()
+            if label in labels
         )
-        left_ids, right_ids = matching
         left_labels = state.pop(left_ids)
         right_labels = state.pop(right_ids)
-        shared, next_labels = _merge_labels(left_labels, right_labels)
         steps.append((left_ids, right_ids))
-        merged_ids = _merge_leaf_ids(left_ids, right_ids)
-        state[merged_ids] = next_labels
-        remaining = [candidate for candidate in remaining if candidate not in shared]
+        state[_merge_leaf_ids(left_ids, right_ids)] = left_labels ^ right_labels
+        active_labels.difference_update(left_labels & right_labels)
 
-    _append_product_steps(tuple(state), steps)
+    steps.extend(_left_to_right_steps(tuple(sorted(state))))
     return tuple(steps)
-
-
-def _append_product_steps(
-    component_ids: tuple[_LeafIds, ...],
-    steps: list[_ContractionStep],
-) -> None:
-    ordered_ids = tuple(sorted(component_ids))
-    left_ids = ordered_ids[0]
-    for right_ids in ordered_ids[1:]:
-        steps.append((left_ids, right_ids))
-        left_ids = _merge_leaf_ids(left_ids, right_ids)
 
 
 def _merge_leaf_ids(left: _LeafIds, right: _LeafIds) -> _LeafIds:
     return tuple(sorted(left + right))
 
 
-def _merge_labels(
-    left: _LabelGroups,
-    right: _LabelGroups,
-) -> tuple[tuple[_Label, ...], _LabelGroups]:
-    shared = _shared_labels(left, right)
-    shared_set = set(shared)
-    next_labels = (
-        tuple(label for label in left[0] if label not in shared_set)
-        + tuple(label for label in right[0] if label not in shared_set),
-        tuple(label for label in left[1] if label not in shared_set)
-        + tuple(label for label in right[1] if label not in shared_set),
+def _open_labels(left: _LabelGroups, right: _LabelGroups) -> _LabelGroups:
+    shared = set(_flatten_labels(left)).intersection(_flatten_labels(right))
+    return (
+        tuple(label for label in left[0] + right[0] if label not in shared),
+        tuple(label for label in left[1] + right[1] if label not in shared),
     )
-    return shared, next_labels
 
 
 def _contract_values(
@@ -410,38 +335,26 @@ def _contract_values(
     right: _NodeValue,
     target: _LabelGroups | None = None,
 ) -> _NodeValue:
-    left_tensor, left_labels = left.tensor, left.labels
-    right_tensor, right_labels = right.tensor, right.labels
-    left_flat = _flatten_labels(left_labels)
-    right_flat = _flatten_labels(right_labels)
-    shared, next_labels = _merge_labels(left_labels, right_labels)
-    if target is not None:
-        next_labels = target
-    shared_set = set(shared)
-    right_positions = {
-        label: axis for axis, label in enumerate(right_flat)
-    }
-    left_axes = tuple(left.axes[left_flat.index(label)] for label in shared)
-    right_axes = tuple(right.axes[right_positions[label]] for label in shared)
-    open_positions: dict[_Label, tuple[int, int]] = {
-        label: (0, left.axes[axis])
-        for axis, label in enumerate(left_flat)
-        if label not in shared_set
-    }
-    open_positions.update(
-        {
-            label: (1, right.axes[axis])
-            for axis, label in enumerate(right_flat)
-            if label not in shared_set
-        }
-    )
+    left_positions = dict(zip(_flatten_labels(left.labels), left.axes, strict=True))
+    right_positions = dict(zip(_flatten_labels(right.labels), right.axes, strict=True))
+    # The contraction order follows the left operand, not set iteration order.
+    shared = tuple(label for label in left_positions if label in right_positions)
+    left_axes = tuple(left_positions[label] for label in shared)
+    right_axes = tuple(right_positions[label] for label in shared)
+    next_labels = target if target is not None else _open_labels(left.labels, right.labels)
+
+    def ref(label: _Label) -> tuple[int, int]:
+        if label in left_positions:
+            return (0, left_positions[label])
+        return (1, right_positions[label])
+
     output_refs = (
-        tuple(open_positions[label] for label in next_labels[0]),
-        tuple(open_positions[label] for label in next_labels[1]),
+        tuple(ref(label) for label in next_labels[0]),
+        tuple(ref(label) for label in next_labels[1]),
     )
     tensor = tensorcontract(
-        left_tensor,
-        right_tensor,
+        left.tensor,
+        right.tensor,
         axes=(left_axes, right_axes),
         output=output_refs,
         conjugate=(left.conjugate, right.conjugate),
@@ -451,16 +364,6 @@ def _contract_values(
 
 def _flatten_labels(labels: _LabelGroups) -> tuple[_Label, ...]:
     return labels[0] + labels[1]
-
-
-def _shared_labels(
-    left: _LabelGroups,
-    right: _LabelGroups,
-) -> tuple[_Label, ...]:
-    right_set = set(_flatten_labels(right))
-    return tuple(
-        label for label in _flatten_labels(left) if label in right_set
-    )
 
 
 def _normalize_operand(operand: _OperandInput, position: int) -> _IndexedTensor:
@@ -512,32 +415,24 @@ def _parse_labels(text: str, clause_name: str) -> tuple[str, ...]:
 def _validate_network(
     operands: tuple[_IndexedTensor, ...],
     output_labels: _LabelGroups,
-) -> tuple[_LabelGroups, ...]:
+) -> None:
     sector_spec = operands[0].tensor.space.sector_spec
-    operand_label_groups: list[_LabelGroups] = []
-    occurrences: dict[_Label, list[_Occurrence]] = defaultdict(list)
+    occurrences: dict[_Label, list[_native.ElementarySpace]] = defaultdict(list)
     for tensor_index, operand in enumerate(operands):
         if len(operand.labels) != operand.tensor.numind:
             raise ValueError(
                 f"operand {tensor_index} must have one label per tensor index"
             )
-        labels = (
-            operand.labels[: operand.tensor.numout],
-            operand.labels[operand.tensor.numout :],
-        )
-        operand_label_groups.append(labels)
         if operand.tensor.space.sector_spec != sector_spec:
             raise ValueError("all tensors must use the same sector family")
 
-        for axis, label in enumerate(_flatten_labels(labels)):
+        for axis, label in enumerate(operand.labels):
             effective_space = (
                 operand.tensor.space[axis].dual()
                 if operand.conjugate
                 else operand.tensor.space[axis]
             )
-            occurrences[label].append(
-                (tensor_index, axis, effective_space)
-            )
+            occurrences[label].append(effective_space)
 
     output_flat = _flatten_labels(output_labels)
     if len(output_flat) != len(set(output_flat)):
@@ -557,12 +452,10 @@ def _validate_network(
             raise ValueError(
                 f"contracted label {label!r} must occur exactly twice"
             )
-        if entries[0][2].dual() != entries[1][2]:
+        if entries[0].dual() != entries[1]:
             raise ValueError(
                 f"contracted label {label!r} must join dual-compatible spaces"
             )
-
-    return tuple(operand_label_groups)
 
 
 def _normalize_sequence(value: object, name: str) -> tuple[object, ...]:
@@ -693,20 +586,8 @@ def _normalize_ncon_output(
         groups: tuple[list[int], list[int]] = ([], [])
         for operand in operands:
             tensor_labels = cast(tuple[int, ...], operand.labels)
-            effective_numout = (
-                operand.tensor.numin
-                if operand.conjugate
-                else operand.tensor.numout
-            )
-            for axis, label in enumerate(tensor_labels):
-                if label > 0:
-                    continue
-                effective_axis = _effective_axis(
-                    operand.tensor.space,
-                    axis,
-                    operand.conjugate,
-                )
-                groups[0 if effective_axis < effective_numout else 1].append(label)
+            for group, axes in zip(groups, operand.axis_groups, strict=True):
+                group.extend(tensor_labels[axis] for axis in axes if tensor_labels[axis] < 0)
         return (
             tuple(sorted(groups[0], reverse=True)),
             tuple(sorted(groups[1], reverse=True)),
@@ -750,15 +631,3 @@ def _normalize_ncon_order(
     ):
         raise ValueError("order must contain every positive label exactly once")
     return normalized
-
-
-def _effective_axis(
-    space: _native.HomSpace,
-    axis: int,
-    conjugate: bool,
-) -> int:
-    if not conjugate:
-        return axis
-    if axis < space.numout:
-        return space.numin + axis
-    return axis - space.numout

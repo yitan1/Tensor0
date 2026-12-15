@@ -110,6 +110,14 @@ removing singleton/fused axes can change locality ranks. CPU and CUDA both consu
 this canonical layout; CPU execution may still choose different row/block/partial-
 sum schedules, so shared metadata does not imply bitwise-identical arithmetic.
 
+CPU Copy and Update can execute canonical records without building a second
+traversal plan. Rank-zero and rank-one records need no blocking. For higher
+ranks, the blocking model charges at most one cache line per operand per
+element, so a sufficiently small record fits regardless of strides or dtype.
+If every record qualifies and no worker needs to split a domain, parallel
+workers and batches share the immutable records. Otherwise the executor uses
+the generated traversal planner. Buffers and coefficients remain per call.
+
 CPU Accumulation caches immutable generated traversal programs in its prepared
 state, keyed by source and result item sizes, independently of the worker count.
 Both serial and parallel execution reuse these programs. Parallel task planning
@@ -121,17 +129,59 @@ results are not cached. Reuse therefore benefits repeated execution of the same
 prepared instance even when tensor values change, but does not eliminate first-use
 preparation or parallel scheduling costs.
 
+Generic tree transforms batch recoupling matrices by destination row count,
+source row count, and flattened subblock size. Both pack and unpack offsets
+follow the same bucket order, so the temporary rows are contiguous without
+changing the public storage order. Each group retains its own subblock strides
+and permutation. Scalar groups still take the direct affine path.
+
+For mixed scalar and matrix groups, small matrix blocks can use a gather
+and a unique-index scatter around the same batched multiplication. Both
+selections must be unique in native subblock layouts. The two static int32
+address tables are built in arena order, not over the full storage. Each
+must fit the three fixed int64 words per corresponding affine record on
+average (at most six elements per record). This bounds address data, not
+compiler memory or execution time. The route requires an empty sharding
+mesh, int32-addressable storage, and matching F32/F64/C64/C128 input and
+result types. Other layouts retain affine packing and unpacking.
+
+Static unit weights from affine tree transforms can use implicit scaling without
+changing Accumulation into Copy. Affine matrix unpack keeps its unit source
+coefficient as a host literal so that the Update pullback need not repeat it
+once per record. Dynamic coefficients remain operands even at a value of one;
+no device value is read to make this decision.
+
 Weighted affine producers also preserve an internal `outputs_disjoint` guarantee
 when selected destination subblocks from their disjoint layout are unique.
-Repeated destination selections and raw calls remain generic accumulations.
+On both CPU and CUDA, this means at most one contribution per output address.
+Native validation checks injectivity within each record; the producer guarantees
+that destinations do not overlap across records. Repeated destination selections
+and reduction fibers require generic accumulation.
 The CPU executor skips global output-geometry planning for these injective maps:
 workers process ranges of shared immutable traversal programs, while independent
 batches retain batch scheduling. A single large record uses the existing map
-subdomain splitter; multiple records are not individually split or load-balanced
-by work in this initial path. Output initialization, scaling, mixed arithmetic,
-and writeback still use the accumulation kernel. Source and coefficient JVP keep the proof;
-transpose drops it because repeated source reads can become gradient write
-conflicts. CUDA also uses this proof to batch eligible disjoint accumulation
+subdomain splitter. For multiple disjoint records, if one record accounts for
+more than half the elements, preparation can split it into up to 32 cached
+subdomains using a budget of one piece per 32,768 elements. The pieces retain
+the original coefficient index and do not fix the runtime worker count.
+After a split, each program stores its midpoint in the cumulative element
+count. When programs outnumber workers, each worker takes the programs whose
+midpoints fall in its element range. This balances by element count rather
+than program count without splitting a program during execution.
+For disjoint CPU maps each destination receives at most one contribution.
+If the total work equals the output size, the records cover every destination
+and no prefill is needed. A zero coefficient writes positive zero to its own
+region without reading the source. Partial maps retain the prefill for holes.
+Each active write still adds the mapped value to positive zero in the promoted
+type before conversion; raw Copy would not preserve these semantics.
+Source and coefficient JVP keep the proof. Transpose swaps source and destination
+proofs, so repeated source reads do not imply independent gradient writes.
+Affine grouped tree transforms carry a read-side proof through Copy and Update.
+Packing requires unique source indices in a native partitioned layout;
+unpacking reads separate contiguous arena slices with a permutation of axes.
+These flags affect only the source pullback, not the forward native calls.
+Repeated pack selections and unknown source layouts retain generic sums.
+CUDA also uses this proof to batch eligible disjoint accumulation
 records into one launch; other cases retain ordered execution. See
 [CUDA accumulation](cuda.md#accumulation) for compatibility requirements.
 The CPU worker granularity remains 32K.
@@ -618,7 +668,20 @@ Native Copy avoids zero-filling a nonempty output only when one record proves de
 complete destination coverage, including signed-stride permutations and scalar
 records. Sparse or multiple records retain the prefill. The generic CPU affine-row
 traversal avoids a coordinate vector for rank-zero and rank-one records; higher
-ranks still track outer coordinates. Neither change alters the CPU batch scheduler.
+ranks still track outer coordinates. For a single batch below the parallel work
+threshold, Copy and Update execute nonempty rank-zero and rank-one records
+directly when the whole map has this form. No axis reordering or blocking is
+needed, and output initialization and record order are unchanged.
+
+For a single batch with multiple shared, nonempty records, a multidimensional
+record that may need blocking does not force a traversal plan for every record.
+If each record has at most 32,768 elements, preparation groups whole records
+by element count. Tasks retain the immutable boundaries and records until
+completion. Each invocation still selects workers using the current thread limit.
+Workers execute small or rank-one records directly. For larger records, they
+estimate the memory region from the prepared strides and operand sizes. If it
+fits the block budget, they execute the record without building a blocking
+plan. Maps needing intra-record parallelism still use the subdomain scheduler.
 
 Native Copy, Update, Dot, Reduction and address accumulation can schedule independent
 storage batches on XLA's CPU FFI thread pool. Copy and Update can also partition
@@ -643,6 +706,14 @@ ordered overlap across records remain legal. Reverse AD for nonzero-stride
 repeated source addresses is unsupported, while forward reads remain legal.
 Arithmetic and buffer alias contracts are unchanged. These scheduled operations
 complete through an FFI Future, including error completion.
+
+CPU stride pullbacks use F32 for F16/BF16 coefficient gradients, including the
+sum across batches for a shared coefficient. Source gradients also use F32
+accumulation for zero-stride repetitions and for multiple records without a
+proof of disjoint writes. Gradients are cast back to the primal dtype. Copy
+still converts each cotangent to the source dtype before accumulating it.
+These internal choices do not change forward Dot or Reduction accumulator
+storage, which follows the requested result dtype.
 
 `tensor0._stride` exports `set_num_threads`, `get_num_threads`,
 `enable_threads` and `disable_threads`. The process-wide native limit bounds

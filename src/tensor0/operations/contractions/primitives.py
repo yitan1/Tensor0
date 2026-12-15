@@ -7,9 +7,10 @@ from typing import TypeAlias, cast
 import jax.numpy as jnp
 
 from ... import _native
-from ..._stride._tensor_ops import _strided_tensortrace
+from ..._stride._tensor_ops import _strided_tensortrace, _structural_entries
 from ...structure.layout import get_degeneracystructure, get_sectorstructure
 from ...structure.spaces import hom, sector_spec, storage_dim
+from ...tensor._metric import _accumulation_dtype
 from ...tensor.dense import _trivial_dense_array
 from ...tensor.linalg import _compose
 from ...tensor.storage import _require_jax_storage_data, _require_unbatched_storage
@@ -21,6 +22,16 @@ from ..transforms import (
     _treepermuter,
     permute,
     twist,
+)
+
+# Only these nontrivial sectors allow ordinary interchange and deferred adjoints.
+_BOSONIC_LAYOUT_SECTORS = (
+    _native.U1Irrep,
+    _native.Z2Irrep,
+    _native.Z3Irrep,
+    _native.Z4Irrep,
+    _native.SU2Irrep,
+    _native.U1SU2Irrep,
 )
 
 AxisRef: TypeAlias = tuple[int, int]
@@ -153,63 +164,6 @@ def _permutation_copy_cost(
     return storage_dim(space)
 
 
-def _contraction_candidate(
-    spaces: tuple[_native.HomSpace, _native.HomSpace],
-    contracted_axes: tuple[tuple[int, ...], tuple[int, ...]],
-    open_axes: tuple[tuple[int, ...], tuple[int, ...]],
-    sort_position: int,
-    output_permutation: TraceOutput | None = None,
-    reversed_operands: bool = False,
-) -> _ContractionPlan:
-    pairs = tuple(
-        zip(
-            contracted_axes[0],
-            contracted_axes[1],
-            strict=True,
-        )
-    )
-    ordered_pairs = tuple(sorted(pairs, key=lambda pair: pair[sort_position]))
-    left_contracted = tuple(pair[0] for pair in ordered_pairs)
-    right_contracted = tuple(pair[1] for pair in ordered_pairs)
-
-    if reversed_operands:
-        left_permutation = (open_axes[1], right_contracted)
-        right_permutation = (left_contracted, open_axes[0])
-        left_space, right_space = spaces[1], spaces[0]
-    else:
-        left_permutation = (open_axes[0], left_contracted)
-        right_permutation = (right_contracted, open_axes[1])
-        left_space, right_space = spaces
-
-    copy_cost = (
-        _permutation_copy_cost(left_space, left_permutation)
-        + _permutation_copy_cost(right_space, right_permutation)
-    )
-    if output_permutation is None:
-        output_permutation = (
-            tuple(range(len(open_axes[0]))),
-            tuple(range(len(open_axes[0]), len(open_axes[0]) + len(open_axes[1]))),
-        )
-    if reversed_operands:
-        nleft, nright = map(len, open_axes)
-        output_permutation = (
-            tuple(axis + nright if axis < nleft else axis - nleft for axis in output_permutation[0]),
-            tuple(axis + nright if axis < nleft else axis - nleft for axis in output_permutation[1]),
-        )
-    canonical_space = hom(
-        left_space.permute(*left_permutation).codomain,
-        right_space.permute(*right_permutation).domain,
-    )
-    copy_cost += _permutation_copy_cost(canonical_space, output_permutation)
-    return _ContractionPlan(
-        left_permutation,
-        right_permutation,
-        copy_cost,
-        reversed_operands,
-        output_permutation,
-    )
-
-
 def _select_contraction_plan(
     spaces: tuple[_native.HomSpace, _native.HomSpace],
     contracted_axes: tuple[tuple[int, ...], tuple[int, ...]],
@@ -217,21 +171,52 @@ def _select_contraction_plan(
     output_permutation: TraceOutput | None = None,
     allow_reversal: bool = False,
 ) -> _ContractionPlan:
-    return min(
-        (
-            _contraction_candidate(
-                spaces,
-                contracted_axes,
-                open_axes,
-                sort_position,
-                output_permutation,
-                reversed_operands,
+    # Keep left-sorted pairs first on ties. Sorting by the other operand often
+    # yields exactly the same pairing order, especially for aligned products.
+    pairs = sorted(zip(*contracted_axes, strict=True))
+    orders = [pairs]
+    if len(pairs) > 1:
+        by_right = sorted(pairs, key=lambda pair: pair[1])
+        if by_right != pairs:
+            orders.append(by_right)
+
+    nleft, nright = map(len, open_axes)
+    if output_permutation is None:
+        output_permutation = (tuple(range(nleft)), tuple(range(nleft, nleft + nright)))
+    candidates = []
+    for reverse in ((False, True) if allow_reversal else (False,)):
+        left, right = (1, 0) if reverse else (0, 1)
+        output = output_permutation
+        if reverse:
+            output = (
+                tuple(i + nright if i < nleft else i - nleft for i in output[0]),
+                tuple(i + nright if i < nleft else i - nleft for i in output[1]),
             )
-            for reversed_operands in ((False, True) if allow_reversal else (False,))
-            for sort_position in ((0, 1) if len(contracted_axes[0]) > 1 else (0,))
-        ),
-        key=lambda candidate: candidate.copy_cost,
-    )
+
+        # Only the open axes determine the result space, not the ordering of
+        # contracted pairs. An identity output needs no space construction.
+        split = len(open_axes[left])
+        output_cost = 0
+        if output != (tuple(range(split)), tuple(range(split, nleft + nright))):
+            canonical_space = hom(
+                spaces[left].permute(open_axes[left], contracted_axes[left]).codomain,
+                spaces[right].permute(contracted_axes[right], open_axes[right]).domain,
+            )
+            output_cost = _permutation_copy_cost(canonical_space, output)
+
+        for order in orders:
+            lhs = (open_axes[left], tuple(pair[left] for pair in order))
+            rhs = (tuple(pair[right] for pair in order), open_axes[right])
+            cost = (
+                _permutation_copy_cost(spaces[left], lhs)
+                + _permutation_copy_cost(spaces[right], rhs)
+                + output_cost
+            )
+            plan = _ContractionPlan(lhs, rhs, cost, reverse, output)
+            if cost == 0:
+                return plan
+            candidates.append(plan)
+    return min(candidates, key=lambda plan: plan.copy_cost)
 
 
 def _normalize_trace_axes(value: object, rank: int) -> TraceAxes:
@@ -293,7 +278,7 @@ def _prepare_contraction_operand(
 ) -> TensorMap:
     if not conjugate:
         return permute(value, permutation)
-    if not symmetric_boson or value.space.sector_spec == _native.Trivial:
+    if not symmetric_boson:
         return permute(value.adjoint(), permutation)
 
     adjoint_space = hom(value.space.domain, value.space.codomain)
@@ -396,14 +381,7 @@ def tensorcontract(
             conjugate_flags,
         )
 
-    symmetric_boson = sector_spec(left_space) in (
-        _native.U1Irrep,
-        _native.Z2Irrep,
-        _native.Z3Irrep,
-        _native.Z4Irrep,
-        _native.SU2Irrep,
-        _native.U1SU2Irrep,
-    )
+    symmetric_boson = sector_spec(left_space) in _BOSONIC_LAYOUT_SECTORS
     plan = _select_contraction_plan(
         (left_space, right_space),
         (mapped_left_axes, mapped_right_axes),
@@ -561,7 +539,9 @@ def tensortrace(
         source_value.storage.data,
         "tensortrace()",
     )
-    result_dtype = _trace_result_dtype(source_data, transformer)
+    entries, result_dtype = _structural_entries(
+        _iter_trace_entries(transformer), _trace_result_dtype(source_data, transformer),
+    )
     source_subblocks = source_degeneracystructure.subblockstructure
     destination_subblocks = destination_degeneracystructure.subblockstructure
     trace_count = len(trace_axes[0])
@@ -573,15 +553,15 @@ def tensortrace(
         destination_size=destination_degeneracystructure.total_dim,
         source_subblocks=source_subblocks,
         destination_subblocks=destination_subblocks,
-        entries=_iter_trace_entries(transformer),
-        result_dtype=result_dtype,
+        entries=entries,
+        result_dtype=_accumulation_dtype(result_dtype) or result_dtype,
         permutation=flat_permutation,
         num_open_out=num_open_out,
         num_open_in=num_open_in,
         trace_count=trace_count,
     )
 
-    return TensorMap(destination_space, destination_data)
+    return TensorMap(destination_space, destination_data.astype(result_dtype))
 
 
 def _iter_trace_entries(
@@ -624,9 +604,11 @@ def _trivial_tensortrace_validated(
         value,
         canonical_permutation[0] + canonical_permutation[1],
     )
+    accumulator = _accumulation_dtype(result_dtype)
     for trace_index in reversed(range(trace_count)):
         value = jnp.trace(
             value,
+            dtype=accumulator,
             axis1=num_open_out + trace_index,
             axis2=value.ndim - 1,
         )

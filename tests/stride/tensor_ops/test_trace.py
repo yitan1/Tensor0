@@ -12,7 +12,7 @@ from tensor0._stride import _jax
 from tensor0._stride._layout import AffineRecord, contiguous_strides
 from tensor0._stride._tensor_ops import _strided_tensortrace
 
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import check_cuda_rejection, native_available, stride_backend
 from tests.stride.support.oracles.trace import scalar_trace
 
 
@@ -57,7 +57,7 @@ def test_packed_trace_real_trace_subblocks_coefficients_and_batches(batch_shape,
         output_shapes=((2, 1),) * 3, reduction_axes=((False, True),) * 3,
         source_size=26, output_size=4,
     )
-    assert "tensor0_stride_reduction_f32_cpu_v1" in compiled.lower(
+    assert f"tensor0_stride_reduction_f32_{stride_backend(source)}_v1" in compiled.lower(
         source, jnp.float32(.5), jnp.int32(2)).as_text()
 
 
@@ -111,10 +111,15 @@ def test_packed_trace_empty_input_and_entries(batch_shape, entries):
 def test_packed_trace_numeric_contract_and_coefficient_types():
     with jax.enable_x64():
         source = jnp.asarray([16777217], dtype=jnp.int32)
-        np.testing.assert_array_equal(scalar_trace(source, (None,), jnp.int64), [16777217])
-        np.testing.assert_array_equal(scalar_trace(source, (jnp.float32(1),), jnp.int64), [16777217])
+        for coefficient in (None, jnp.float32(1)):
+            run = lambda: scalar_trace(source, (coefficient,), jnp.int64)
+            if not check_cuda_rejection(source, run, result_dtype=jnp.int64, op="reduction"):
+                np.testing.assert_array_equal(run(), [16777217])
         source = jnp.asarray([-1, 1], dtype=jnp.float32)
-        np.testing.assert_array_equal(scalar_trace(source, (None, jnp.float64(1 + 2**-24)), jnp.float32), [2**-24])
+        factor = jnp.float64(1 + 2**-24)
+        run = lambda: scalar_trace(source, (None, factor), jnp.float32)
+        if not check_cuda_rejection(source, run, coefficient=factor, op="reduction"):
+            np.testing.assert_array_equal(run(), [2**-24])
         source = jnp.asarray([1e30, np.inf], dtype=jnp.float32)
         np.testing.assert_array_equal(scalar_trace(source, (None, 1e-46), jnp.float32), source[:1])
         source = jnp.asarray([1, 1e20, -1e20], dtype=jnp.float32)
@@ -133,15 +138,18 @@ def test_packed_trace_zero_output_storage():
 
 
 @pytest.mark.skipif(not native_available(), reason='native CPU stride is unavailable')
-def test_packed_trace_empty_record_keeps_original_coefficient_index():
-    actual = _strided_tensortrace(
-        jnp.asarray([2], dtype=jnp.int32), destination_size=1,
+@pytest.mark.parametrize("dtype", [jnp.int32, jnp.float32])
+def test_packed_trace_empty_record_keeps_original_coefficient_index(dtype):
+    source = jnp.asarray([2], dtype=dtype)
+    run = lambda: _strided_tensortrace(
+        source, destination_size=1,
         source_subblocks=(SimpleNamespace(sizes=(0, 0), strides=(1, 1), offset=0),
                           SimpleNamespace(sizes=(1, 1), strides=(1, 1), offset=0)),
         destination_subblocks=(SimpleNamespace(sizes=(), strides=(), offset=0),),
-        entries=((0, 0, None), (1, 0, jnp.int32(3))), result_dtype=jnp.int32,
+        entries=((0, 0, None), (1, 0, jnp.int32(3))), result_dtype=dtype,
         permutation=(), num_open_out=0, num_open_in=0, trace_count=1)
-    np.testing.assert_array_equal(actual, [6])
+    if not check_cuda_rejection(source, run, op="reduction"):
+        np.testing.assert_array_equal(run(), [6])
 
 
 @pytest.mark.skipif(not native_available(), reason='native CPU stride is unavailable')

@@ -10,7 +10,7 @@ import pytest
 
 from tensor0._stride._tensor_ops import _strided_tensortrace
 
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import check_cuda_rejection, native_available, stride_backend
 from tests.stride.support.oracles.reduction import CROSS, CROSS_SHAPE_TYPES, compare_derivatives
 from tests.stride.support.oracles.trace import packed_trace, reference_trace, scalar_trace
 from tests.stride.support.samples import values
@@ -36,6 +36,8 @@ def test_mixed_reduction_multirecord_trace_mixed_source_ad(source_dtype, result_
             values, destination_size=5, source_subblocks=inputs, destination_subblocks=outputs,
             entries=((2, 0, None), (0, 0, None), (1, 1, factor), (0, 1, second)),
             result_dtype=result_dtype, permutation=(), num_open_out=1, num_open_in=0, trace_count=1)
+        if check_cuda_rejection(source, lambda: run(source), result_dtype=result_dtype, op="reduction"):
+            return
         def oracle(values):
             first = values[..., jnp.asarray([[0, 3], [4, 7]])]
             repeated = values[..., jnp.asarray([[3, 0], [3, 0]])]
@@ -88,6 +90,9 @@ def test_trace_higher_derivatives_with_fixed_mixed_coefficient(dtype, factor, fi
             source = source + 1j * (source - 2)
         coefficient = jnp.asarray(factor, dtype=dtype)
         fixed = jnp.asarray(2, dtype=fixed_dtype)
+        if check_cuda_rejection(source, lambda: packed_trace(source, coefficient, fixed),
+                                coefficient=fixed, op="reduction"):
+            return
         def objective(function, data, value):
             result = function(data, value, fixed)
             return jnp.real(jnp.sum(result * jnp.conj(result)))
@@ -123,6 +128,8 @@ def test_low_precision_coefficient_dtypes(dtype, coefficient_dtype):
         source = jnp.ones(1, dtype=dtype)
         factor = jnp.asarray(2, dtype=coefficient_dtype)
         run = lambda value: scalar_trace(source, (value,), source.dtype)
+        if check_cuda_rejection(source, lambda: run(factor), op="reduction"):
+            return
         primal, tangent = jax.jvp(run, (factor,), (jnp.ones_like(factor),))
         np.testing.assert_array_equal(primal, [2])
         np.testing.assert_array_equal(tangent, [1])
@@ -143,6 +150,9 @@ def test_trace_cross_kind_contract(source_dtype, coefficient_dtype, dtype):
         if dtype.startswith("float"):
             first, second = jnp.real(first), jnp.real(second)
         return (first.astype(dtype) + second.astype(dtype)).reshape(1)
+    if check_cuda_rejection(source, lambda: run(source, factor), result_dtype=dtype,
+                            coefficient=factor, op="reduction"):
+        return
     if (source_dtype, coefficient_dtype, dtype) in CROSS_SHAPE_TYPES:
         compare_derivatives(run, reference, (source, factor))
     else:
@@ -203,6 +213,8 @@ def test_packed_trace_typed_coefficients_source_ad(source_dtype, coefficient_dty
         def reference(data):
             return reference_trace(data, factor, second)
 
+        if check_cuda_rejection(source, lambda: execute(source), coefficient=factor, op="reduction"):
+            return
         result, derivative = jax.jit(lambda data, scale, delta: jax.jvp(
             lambda value: packed_trace(value, scale, second), (data,), (delta,)))(source, factor, tangent)
         expected, expected_derivative = jax.jvp(reference, (source,), (tangent,))
@@ -256,11 +268,14 @@ def test_packed_trace_nested_vmap_and_second_source_derivative():
 
 @pytest.mark.usefixtures("enable_x64")
 @pytest.mark.skipif(not native_available(), reason='native CPU stride unavailable')
-def test_packed_trace_scalar_coefficient_derivatives_and_bilinear_transpose_boundary():
-    source, factor = jnp.ones(1), jnp.float32(2)
+@pytest.mark.parametrize("factor_dtype", [jnp.float32, jnp.float64])
+def test_packed_trace_scalar_coefficient_derivatives_and_bilinear_transpose_boundary(factor_dtype):
+    source, factor = jnp.ones(1), factor_dtype(2)
     execute = lambda data, scale: scalar_trace(data, (scale,), data.dtype)
+    if check_cuda_rejection(source, lambda: execute(source, factor), coefficient=factor, op="reduction"):
+        return
     np.testing.assert_array_equal(jax.jvp(lambda scale: execute(source, scale),
-        (factor,), (jnp.float32(1),))[1], [1])
+        (factor,), (factor_dtype(1),))[1], [1])
     source_gradient, factor_gradient = jax.vjp(execute, source, factor)[1](jnp.ones(1))
     np.testing.assert_array_equal(source_gradient, [2])
     np.testing.assert_array_equal(factor_gradient, 1)
@@ -277,6 +292,8 @@ def test_packed_trace_scalar_coefficient_derivatives_and_bilinear_transpose_boun
 def test_packed_trace_mixed_storage_source_ad():
     source = jnp.ones(1, dtype=jnp.float32)
     execute = lambda data: scalar_trace(data, (jnp.float32(2),), jnp.float16)
+    if check_cuda_rejection(source, lambda: execute(source), result_dtype=jnp.float16, op="reduction"):
+        return
     assert execute(source).dtype == jnp.float16
     gradient = jax.vjp(execute, source)[1](jnp.ones(1, dtype=jnp.float16))[0]
     assert gradient.dtype == source.dtype
@@ -302,14 +319,17 @@ def test_packed_trace_zero_and_real_complex_one_shortcuts():
 
 @pytest.mark.usefixtures("enable_x64")
 @pytest.mark.skipif(not native_available(), reason='native CPU stride unavailable')
-def test_packed_trace_strong_coefficient_precision_and_reverse_record_carry():
+@pytest.mark.parametrize("factor_dtype,delta", [(jnp.float32, 2**-23), (jnp.float64, 2**-24)])
+def test_packed_trace_strong_coefficient_precision_and_reverse_record_carry(factor_dtype, delta):
     with jax.enable_x64():
-        factor = jnp.float64(1 + 2**-24)
+        factor = factor_dtype(1 + delta)
         source = jnp.asarray([-1, 1], dtype=jnp.float32)
         execute = lambda data: scalar_trace(data, (None, factor), data.dtype)
+        if check_cuda_rejection(source, lambda: execute(source), coefficient=factor, op="reduction"):
+            return
         value, tangent = jax.jvp(execute, (source,), (source,))
-        np.testing.assert_array_equal(value, [2**-24])
-        np.testing.assert_array_equal(tangent, [2**-24])
+        np.testing.assert_array_equal(value, [delta])
+        np.testing.assert_array_equal(tangent, [delta])
 
         def split(data):
             return _strided_tensortrace(
@@ -321,7 +341,8 @@ def test_packed_trace_strong_coefficient_precision_and_reverse_record_carry():
                 permutation=(), num_open_out=0, num_open_in=0, trace_count=0)
 
         reverse = jax.jit(lambda value: jax.linear_transpose(split, jnp.ones(1, dtype=jnp.float32))(value)[0])
-        np.testing.assert_array_equal(reverse(source), [2**-24])
+        np.testing.assert_array_equal(reverse(source), [delta])
         text = reverse.lower(source).as_text()
-        assert text.count("stablehlo.custom_call @tensor0_stride_accumulation_f32_cpu_v1") == 1
+        target = f"tensor0_stride_accumulation_f32_{stride_backend(source)}_v1"
+        assert text.count(f"stablehlo.custom_call @{target}") == 1
         assert "scatter" not in text

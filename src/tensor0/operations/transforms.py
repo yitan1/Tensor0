@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
 import sys
 from typing import TypeAlias
 
@@ -9,9 +8,11 @@ from jax import Array
 import jax.numpy as jnp
 
 from .. import _native
-from .._stride._tensor_ops import _strided_affine_transform, _strided_tree_transform
+from .._stride._tensor_ops import _strided_affine_transform, _strided_tree_transform, _structural_entries
 from ..structure.spaces import hom
 from ..structure.layout import (
+    _cache_get,
+    _cache_set,
     _sectorstructure_key,
     get_degeneracystructure,
     get_sectorstructure,
@@ -23,7 +24,6 @@ from ..tensor.tensor_map import TensorMap
 Permutation: TypeAlias = tuple[tuple[int, ...], tuple[int, ...]]
 _TransformerCache: TypeAlias = OrderedDict[object, _native.TreeTransformer]
 
-_TRANSFORMER_CACHE_MAXSIZE = 10_000
 _USIZE_MAX = 2 * sys.maxsize + 1
 _TREE_BRAIDER_CACHE: _TransformerCache = OrderedDict()
 _TREE_TRANSPOSER_CACHE: _TransformerCache = OrderedDict()
@@ -206,7 +206,6 @@ def _permute_to_adjoint_destination(
         return permute(tensor, (p_codomain, p_domain)).adjoint()
     destination_space = hom(parent_space.domain, parent_space.codomain)
     source_layout = get_degeneracystructure(source_space)
-    parent_layout = get_degeneracystructure(parent_space)
     destination_layout = get_degeneracystructure(destination_space)
     if destination_layout.total_dim == 0:
         # The established grouped transform determines the dtype of an empty
@@ -223,19 +222,21 @@ def _permute_to_adjoint_destination(
     # source column. Swap the pair to locate the exact adjoint destination;
     # do not assume either group's tree ordering or packed offsets survive.
     destination_subblocks = []
-    for index in range(len(parent_layout.subblockstructure)):
+    for index in range(parent_sectors.fusiontree_pair_count):
         tree_pair = parent_sectors.fusiontree_pair_at(index)
         assert tree_pair is not None
         row_tree, column_tree = tree_pair
         destination_index = destination_sectors.fusiontree_pair_index(column_tree, row_tree)
         if destination_index is None:
             raise ValueError("adjoint destination fusion-tree pair is missing")
-        destination_subblocks.append(destination_layout.subblockstructure[destination_index])
+        # The bulk getter would rebuild every Python descriptor on each lookup.
+        subblock = destination_layout.subblock_at(destination_index)
+        assert subblock is not None
+        destination_subblocks.append(subblock)
 
     if transformer.kind == "abelian":
-        entries = (
-            (entry.src, entry.dst, jnp.conj(entry.coeff))
-            for entry in transformer.abelian_data
+        entries, result_dtype = _structural_entries(
+            ((entry.src, entry.dst, entry.coeff) for entry in transformer.abelian_data), result_dtype,
         )
     elif transformer.kind == "generic":
         entries = (
@@ -305,19 +306,19 @@ def twist(
     if len(factors) != len(subblocks):
         raise RuntimeError("twist factors and degeneracy structure are inconsistent")
     data = _require_jax_storage_data(tensor.storage.data, "twist()")
+    entries, result_dtype = _structural_entries(
+        ((index, index, factor) for index, factor in enumerate(factors)), data.dtype,
+    )
     return TensorMap(
         tensor.space,
         _strided_affine_transform(
             data,
             source_subblocks=subblocks,
             destination_subblocks=subblocks,
-            entries=(
-                (index, index, factor)
-                for index, factor in enumerate(factors)
-            ),
+            entries=entries,
             permutation=(),
             output_size=degeneracystructure.total_dim,
-            result_dtype=data.dtype,
+            result_dtype=result_dtype,
             shape_error="twist source and destination subblock shapes differ",
             source_subblocks_partitioned=True,
         ),
@@ -355,6 +356,9 @@ def flip(
     )
     source_subblocks = get_degeneracystructure(tensor.space).subblockstructure
     dst_degeneracy = get_degeneracystructure(dst_space)
+    records, result_dtype = _structural_entries(
+        ((src, dst, factor) for src, (dst, factor) in enumerate(entries)), result_dtype,
+    )
     # Toggling a fixed set of duality flags is bijective, so each destination
     # subblock is written exactly once.
     return TensorMap(
@@ -363,10 +367,7 @@ def flip(
             source,
             source_subblocks=source_subblocks,
             destination_subblocks=dst_degeneracy.subblockstructure,
-            entries=(
-                (source_index, destination_index, coefficient)
-                for source_index, (destination_index, coefficient) in enumerate(entries)
-            ),
+            entries=records,
             permutation=(),
             output_size=dst_degeneracy.total_dim,
             result_dtype=result_dtype,
@@ -438,20 +439,21 @@ def _treebraider(
         levels_codomain,
         levels_domain,
     )
-    return _cached_transformer(
-        _TREE_BRAIDER_CACHE,
-        key,
-        lambda: _native.tree_braider(
-            src_space,
-            dst_space,
-            get_sectorstructure(src_space),
-            get_sectorstructure(dst_space),
-            p_codomain,
-            p_domain,
-            levels_codomain,
-            levels_domain,
-        ),
+    cached = _cache_get(_TREE_BRAIDER_CACHE, key)
+    if cached is not None:
+        return cached
+
+    transformer = _native.tree_braider(
+        src_space,
+        dst_space,
+        get_sectorstructure(src_space),
+        get_sectorstructure(dst_space),
+        p_codomain,
+        p_domain,
+        levels_codomain,
+        levels_domain,
     )
+    return _cache_set(_TREE_BRAIDER_CACHE, key, transformer)
 
 
 def _treepermuter(
@@ -481,36 +483,19 @@ def _treetransposer(
         p_codomain,
         p_domain,
     )
-    return _cached_transformer(
-        _TREE_TRANSPOSER_CACHE,
-        key,
-        lambda: _native.tree_transposer(
-            src_space,
-            dst_space,
-            get_sectorstructure(src_space),
-            get_sectorstructure(dst_space),
-            p_codomain,
-            p_domain,
-        ),
+    cached = _cache_get(_TREE_TRANSPOSER_CACHE, key)
+    if cached is not None:
+        return cached
+
+    transformer = _native.tree_transposer(
+        src_space,
+        dst_space,
+        get_sectorstructure(src_space),
+        get_sectorstructure(dst_space),
+        p_codomain,
+        p_domain,
     )
-
-
-def _cached_transformer(
-    cache: _TransformerCache,
-    key: object,
-    factory: Callable[[], _native.TreeTransformer],
-) -> _native.TreeTransformer:
-    transformer = cache.get(key)
-    if transformer is not None:
-        cache.move_to_end(key)
-        return transformer
-
-    transformer = factory()
-    cache[key] = transformer
-    cache.move_to_end(key)
-    while len(cache) > _TRANSFORMER_CACHE_MAXSIZE:
-        cache.popitem(last=False)
-    return transformer
+    return _cache_set(_TREE_TRANSPOSER_CACHE, key, transformer)
 
 
 def _transform_result_dtype(

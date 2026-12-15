@@ -47,6 +47,15 @@ Pass `conjugate=(True, False)` or `conjugate=(False, True)` to contract an
 operand through its adjoint orientation. The flags are static operation
 metadata, not dynamic JAX array values.
 
+The planner may reorder contracted pairs to reduce copying. For U(1), every
+intermediate twice-charge in the chosen order must fit in
+`[-(2**63 - 1), 2**63 - 1]`. Near these limits, a partial sum can overflow even
+when the final charge fits. In that case `tensorcontract` raises `ValueError`
+rather than searching for another order. Reordering the pairs in `axes` does
+not force a particular fusion order. For a U(1) contraction without conjugation,
+you can use `permute` to put the paired legs in a representable order in the
+left domain and right codomain, then compose with `@`.
+
 ## Single-Tensor Trace
 
 `tensortrace` pairs axes of one tensor and explicitly orders the remaining

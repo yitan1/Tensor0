@@ -9,7 +9,7 @@ def run_transform(mode):
     import numpy as np
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
     from tensor0 import FermionParity, SU2Irrep, TensorMap, flip, twist, tensortrace, hom, space, to_dense, from_dense
-    from tensor0 import braid, transpose, repartition
+    from tensor0 import braid, transpose, repartition, permute
     from tensor0.structure import get_degeneracystructure
     import tensor0.operations.transforms as transforms
     import tensor0.operations.contractions.primitives as contractions
@@ -49,8 +49,10 @@ def run_transform(mode):
 
     parity = space(FermionParity, {0: 2, 1: 1})
     half = space(SU2Irrep, {1: 1})
+    small = space(SU2Irrep, {0: 1, 1: 1})
     tree_half = space(SU2Irrep, {1: 2})
     cases = (
+        ("permute", hom((small,) * 3, (small,) * 3)),
         ("twist", hom((parity, parity), (parity, parity))),
         ("flip", hom((parity, parity), (parity, parity))),
         ("trace", hom((half, half), (half, half))),
@@ -71,6 +73,8 @@ def run_transform(mode):
         for name, target in cases:
             size = get_degeneracystructure(target).total_dim
             def operation(tensor):
+                if name == "permute":
+                    return permute(tensor, ((0, 4, 2), (3, 1, 5)))
                 if name == "twist":
                     return twist(tensor, 0)
                 if name == "flip":

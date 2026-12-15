@@ -8,7 +8,7 @@ import pytest
 import tensor0.operations.contractions.primitives as primitives
 from tensor0 import (
     FermionParity, SU2Irrep, TensorMap, U1Irrep, U1SU2Irrep,
-    Z2Irrep, Z3Irrep, Z4Irrep, hom, space, tensorcontract, to_dense,
+    Z2Irrep, Z3Irrep, Z4Irrep, hom, permute, space, tensorcontract, to_dense,
 )
 from tensor0.structure import get_degeneracystructure
 
@@ -77,6 +77,47 @@ def test_selected_reverse_matches_independent_dense_product_and_reduces_copies(
     new_gradient = jax.grad(objective, argnums=(0, 1))(left.storage.data, right.storage.data)
     for actual, reference in zip(new_gradient, old_gradient, strict=True):
         np.testing.assert_allclose(np.asarray(actual), np.asarray(reference), rtol=2e-5, atol=2e-5)
+
+
+def test_u1_explicit_contraction_order_avoids_unrepresentable_prefix():
+    limit = 2**63 - 1
+
+    def leg(charge):
+        return space(U1Irrep, {charge: 1})
+
+    lhs = hom((leg(limit),), (leg(-1), leg(limit), leg(1)))
+    rhs = hom((leg(0),) + tuple(lhs[i].dual() for i in (0, 2, 1, 3)), ())
+    left = TensorMap(lhs, jnp.array([2.0]))
+    right = TensorMap(rhs, jnp.array([3.0]))
+
+    # Moving the first leg to the domain gives the invalid prefix -limit - 1.
+    with pytest.raises(ValueError, match="fusion"):
+        permute(left, ((), (0, 1, 2, 3)))
+
+    def contract(a, b):
+        # Cancel the two largest charges before adding the remaining pair.
+        return permute(a, ((), (0, 2, 1, 3))) @ permute(b, ((1, 2, 3, 4), (0,)))
+
+    for compute in (contract, jax.jit(contract)):
+        result = compute(left, right)
+        assert result.space == hom((), (rhs[0].dual(),))
+        np.testing.assert_array_equal(result.storage.data, [6.0])
+
+
+def test_aligned_product_needs_no_candidate_output_space(monkeypatch):
+    factor = space(SU2Irrep, {0: 2, 1: 1})
+    target = hom((factor, factor), (factor, factor))
+
+    def unexpected_space(*args, **kwargs):
+        pytest.fail("an aligned zero-copy plan needs no output space to estimate cost")
+
+    monkeypatch.setattr(primitives, "hom", unexpected_space)
+    plan = primitives._select_contraction_plan(
+        (target, target), ((3, 2), (1, 0)), ((0, 1), (2, 3)), allow_reversal=True,
+    )
+    assert plan.copy_cost == 0
+    assert not plan.reversed_operands
+    assert plan.left_permutation == plan.right_permutation == ((0, 1), (2, 3))
 
 
 def test_tie_keeps_original_orientation_and_fermion_does_not_reverse():
@@ -476,3 +517,32 @@ def test_scalar_group_direct_destination_without_eager_fallback(family, charges,
     parent_dense = np.transpose(np.asarray(to_dense(value)), permutation[0] + permutation[1])
     dense = np.conj(np.transpose(parent_dense, (1, 2, 0)))
     np.testing.assert_allclose(np.asarray(to_dense(result)), dense, rtol=5e-5, atol=5e-5)
+
+
+def test_adjoint_permutation_does_not_rebuild_destination_table_per_pair(monkeypatch):
+    from tensor0.operations import transforms
+
+    factor = space(Z2Irrep, {0: 2, 1: 1})
+    source = _value(hom((factor,) * 3, (factor,)), 1)
+    axes = ((0, 3), (1, 2))
+    expected = transforms.permute(source, axes).adjoint()
+    layout = get_degeneracystructure(expected.space)
+    reads = 0
+
+    class Destination:
+        total_dim = layout.total_dim
+        subblock_at = staticmethod(layout.subblock_at)
+
+        @property
+        def subblockstructure(self):
+            nonlocal reads
+            reads += 1
+            return layout.subblockstructure
+
+    def lookup(target):
+        return Destination() if target == expected.space else get_degeneracystructure(target)
+
+    monkeypatch.setattr(transforms, "get_degeneracystructure", lookup)
+    actual = transforms._permute_to_adjoint_destination(source, *axes)
+    np.testing.assert_array_equal(actual.storage.data, expected.storage.data)
+    assert reads <= 1

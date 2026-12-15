@@ -44,7 +44,9 @@ not a supported migration.
 
 Unavailable native stride routes fail explicitly; Tensor0 does not silently
 substitute element-address gather/scatter or transfer unsupported CUDA work to
-CPU. Native FFI operations appear as `stablehlo.custom_call` in compiler IR;
+CPU. Some small grouped tree transforms use gather/scatter for matrix blocks
+by layout, independently of backend availability; their scalar blocks still
+require native stride. Native FFI operations appear as `stablehlo.custom_call` in compiler IR;
 there is no separate pure-StableHLO stride backend.
 
 JAX x64 and matmul precision settings affect dtypes and numerical accuracy.

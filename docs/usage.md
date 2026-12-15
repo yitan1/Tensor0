@@ -183,6 +183,10 @@ stores that `HomSpace` and a `VectorStorage`-compatible JAX array. Advanced
 layout records and accessors, including `get_degeneracystructure`, remain public
 from `tensor0.structure` rather than the package root.
 
+U(1) twice-charges and intermediate fusion labels must be in the range
+`[-(2**63 - 1), 2**63 - 1]` so every label has a representable dual.
+Out-of-range fusion during space or layout construction raises `ValueError`.
+
 A rank-zero map has no factor from which to infer its sector family, so it must
 be typed explicitly:
 
@@ -207,13 +211,18 @@ ordinary tuple. Use either
 of visible sectors for `UniqueFusion` families, such as `tensor[1, -1]` /
 `tensor.subblock((1, -1))`. A tuple-valued product sector on a rank-one tensor
 needs an outer tuple, for example `tensor[((0, 0),)]`. Returned JAX arrays are
-immutable values rather than write-through views.
+immutable values rather than write-through views. As with `TensorMap`, numerical
+block reads from a `SectorVector` require JAX-backed storage. Convert NumPy input
+with `jnp.asarray` before construction; metadata queries do not read the data.
 
 ## Composition
 
 `TensorMap @ TensorMap` composes matching coupled blocks. Tensor0 follows the
 `hom(codomain, domain)` convention, so the left domain must equal the right
-codomain and the result has the left codomain and right domain.
+codomain and the result has the left codomain and right domain. When both
+operands and the result have the same ordered block sectors, adjacent products
+with identical matrix dimensions can share a batched multiplication. A result
+sector absent from the shared middle space still contributes a zero block.
 
 ```python
 import jax.numpy as jnp
@@ -239,6 +248,13 @@ b = TensorMap(b_space, data_for(b_space))
 c = a @ b
 assert c.space == hom((v,), (x,))
 ```
+
+For float16 and bfloat16 results, `inner` accumulates quantum-dimension-weighted
+block products in float32. The unit-weight path still uses one packed JAX dot.
+`tr` and `tensortrace` keep partial sums in float32 across sectors and traced
+axes before casting to the result dtype. This avoids intermediate half-precision
+overflow, but a final value outside the output range can still overflow. These
+rules do not extend the [native CUDA storage types](cuda.md).
 
 For partial contractions, traces, named tensor networks, and integer-label
 networks, see the [contraction guide](contractions.md).
@@ -431,6 +447,9 @@ with `trunc`. These high-level functions return only the two grouped factors;
 call `svd_trunc` directly when the discarded-weight error is required. Polar
 orthogonalization and backend algorithm objects are not supported.
 
+Compact QR/LQ and Hermitian eigendecompositions can batch adjacent blocks of
+identical shape. Each sector is still factorized independently, in storage order.
+
 Factor dtypes follow JAX linear-algebra promotion. In particular, integer or
 boolean storage produces inexact QR/LQ factors rather than being cast back to
 the input dtype; typed empty outputs use the same promotion rule.
@@ -494,7 +513,9 @@ at degeneracy; gradient guarantees are restricted to nondegenerate spectra.
 bond space. `svd_compact(...)` returns `(u, s, vh)`, where `s` is a
 `DiagonalTensorMap` and composes directly with ordinary tensor maps.
 `svd_full(...)` returns `(u, s, vh)` over the fused codomain/domain spaces, with
-`s` as a regular `TensorMap`.
+`s` as a regular `TensorMap`. In sectors present on only one side, the full
+basis on that side is the identity. Integer and boolean inputs are promoted to
+floating point before decomposition, including for custom matrix rules.
 
 ```python
 import jax.numpy as jnp
@@ -523,14 +544,36 @@ assert s.codomain.spaces == (s.index_space,)
 `DiagonalTensorMap` exposes the shared tensor metadata and block interface,
 diagonal-preserving arithmetic, adjoint, norm, inverse, and cutoff
 pseudoinverse. `to_tensor_map()` remains available for interoperability, but is
-not required for ordinary composition or SVD reconstruction. Pseudoinverse uses
+not required for ordinary composition or SVD reconstruction. Multiplication
+with an ordinary map scales its block rows or columns directly, without
+materializing off-diagonal zeros. Pseudoinverse uses
 the shared ordinary/diagonal reduced-block cutoff described above and maps
 values at or below the cutoff to zero; both tolerances are non-negative.
 
-Use `svd_trunc(...)` with `notrunc()`, `truncrank(...)`, `trunctol(...)`,
-`truncspace(...)`, or `truncerror(...)` when a truncation strategy is needed.
-`rank(...)` and `cond(...)` are SVD-derived helpers; `rank` counts sector ranks
-with quantum-dimension weighting, and `cond` currently supports the 2-norm.
+With no strategy or with `notrunc()`, `svd_trunc(...)` returns the compact factors
+and a scalar zero error without reading the spectrum on the host. This path
+supports JIT and differentiation under the same conditions as `svd_compact`.
+Use `truncrank(...)`, `trunctol(...)`, `truncspace(...)`, or `truncerror(...)`
+for data-dependent truncation. The eager selection step reads the packed
+spectrum once, even when combining strategies. Rank and truncation tolerances
+must be finite and nonnegative.
+
+`rank(...)` counts sector ranks with quantum-dimension weighting.
+If the maximum weighted rank of the stored blocks exceeds `int32`, `rank`
+requires JAX x64 and returns `int64`. It raises `OverflowError` if the bound
+cannot be represented in the enabled integer types.
+
+`cond(tensor, p=2)` (also `p=None`) divides the largest singular value returned
+by `svd_vals` by the smallest across all blocks. An empty spectrum or an exact
+zero minimum gives infinity. Unlike `rank`, it applies no numerical cutoff.
+
+This ratio can differ from the 2-norm condition number of the full matrix.
+Each shared sector contributes only the compact spectrum of its block. For
+example, a 2-by-1 block and a 1-by-2 block with singular values 3 and 2 give
+`cond(tensor) == 1.5`, but the full 3-by-3 matrix has rank 2 and condition
+number infinity. Sectors present on only one side can likewise introduce
+structural zeros. To check numerical invertibility of a square map, compare
+`rank(tensor)` with the physical dimension of its domain.
 
 ### Algorithm Selection and Custom Matrix Rules
 
@@ -576,7 +619,9 @@ truncation-boundary degeneracies is introduced.
 `is_diagonal(...)`, `is_isometric(...)`, `is_unitary(...)`,
 `is_positive_definite(...)`, `equal(...)`, and `allclose(...)` return scalar
 JAX boolean arrays, so eager code may call `bool(...)` while jitted code keeps
-the result as an array. Exact comparison requires equal spaces, dtypes, and values.
+the result as an array. Isometry and unitarity checks use JAX's highest matmul
+precision for the Gram products, without changing ordinary composition.
+Exact comparison requires equal spaces, dtypes, and values.
 Approximate comparison requires equal spaces, uses JAX numerical promotion, and
 requires both tolerances as keyword arguments:
 
@@ -651,6 +696,13 @@ assert restored.space == tensor.space
 involutory: two forward flips can introduce a phase. Use one forward and one
 inverse flip to restore the original tensor. Flipping both sides of a matching
 contraction leg preserves the contraction result.
+
+For integer storage, a structural sign such as a fermionic twist uses integer
+arithmetic, not a floating-point multiplication. If a sign-only transform or
+trace contains a negative sign, boolean storage promotes to int8 and unsigned
+storage promotes to the next wider signed integer. A negative sign on uint32
+requires JAX x64 mode; uint64 has no wider signed type and raises `TypeError`.
+Signed integers retain their width and usual fixed-width overflow behavior.
 
 ### Unit-Space Insertion and Removal
 
@@ -745,7 +797,10 @@ conversion.
 `to_dense(...)` and `from_dense(...)` are public APIs. Trivial tensors use the
 direct immutable array path described above. Other sector families use these
 APIs as correctness-first projection and reconstruction utilities for small
-examples and tests.
+examples and tests. For nontrivial sectors, `to_dense()` accumulates overlapping
+fusion-tree contributions before casting to the output dtype. Floating-point and
+complex storage retain their dtype. Integer and boolean storage produce the JAX
+default floating dtype because fusion coefficients can be fractional.
 
 ```python
 import jax.numpy as jnp

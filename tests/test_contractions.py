@@ -8,7 +8,7 @@ import pytest
 import tensor0.operations.contractions.primitives as contractions
 import tensor0.operations.transforms as transforms
 from tensor0._stride._tensor_ops import _strided_tensortrace
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import check_cuda_rejection, native_available
 from tensor0 import (
     ComplexSpace,
     FermionNumber,
@@ -994,6 +994,31 @@ def test_tensortrace_unit_coefficients_preserve_dtype(dtype, checked_trace_route
     assert checked_trace_route[0]["result_dtype"] == jnp.dtype(dtype)
 
 
+@pytest.mark.parametrize("dtype,diagonal,expected", [
+    (jnp.float16, [40000, 40000, -40000, -39968], 32),
+    (jnp.bfloat16, [4096, 1, -4096, 1], 2),
+])
+@pytest.mark.parametrize("trivial", [False, True])
+def test_low_precision_tensortrace_rounds_after_all_axes(dtype, diagonal, expected, trivial):
+    factor = ComplexSpace(2) if trivial else space(U1Irrep, {0: 2})
+    target = hom((factor, factor), (factor, factor))
+
+    def run(data):
+        x = TensorMap(target, data)
+        return scalar(tensortrace(x, axes=((0, 1), (2, 3)), output=((), ())))
+
+    data = jnp.diag(jnp.array(diagonal, dtype=dtype)).reshape(-1)
+    if not trivial and check_cuda_rejection(data, lambda: run(data), result_dtype=jnp.float32, op="reduction"):
+        return
+    for fn in (run, jax.jit(run)):
+        result = fn(data)
+        assert result.dtype == dtype
+        assert result == expected
+    gradient = jax.jit(jax.grad(run))(data)
+    assert gradient.dtype == dtype
+    np.testing.assert_array_equal(gradient.reshape(4, 4), np.eye(4))
+
+
 @pytest.mark.usefixtures("checked_trace_route")
 def test_tensortrace_nonunit_coefficient_promotes_float16_storage():
     half = space(SU2Irrep, {1: 1})
@@ -1352,6 +1377,24 @@ def test_contract_two_tensors_matches_binary_primitive():
     assert_allclose(result.storage.data, expected.storage.data)
 
 
+@pytest.mark.parametrize("dtype", [jnp.int8, jnp.float16, jnp.bfloat16])
+def test_contract_final_layout_preserves_narrow_product_before_recoupling(dtype):
+    # Reversing the operands to match the requested layout would promote both
+    # inputs to float32 before the product instead of recoupling its result.
+    with jax.default_device(jax.devices("cpu")[0]):
+        factor = space(SU2Irrep, {0: 2, 1: 2})
+        bond = space(SU2Irrep, {0: 1})
+        left = _tensor(hom((factor, factor), (bond,)), dtype)
+        right = _tensor(hom((bond,), (factor, factor)), dtype)
+        scale = 7 if dtype == jnp.int8 else 7.1
+        left = TensorMap(left.space, left.storage.data * jnp.asarray(scale, dtype=dtype))
+        expected = permute(left @ right, ((2, 3), (0, 1)))
+        result = contract((left, "a,b,x"), (right, "x,c,d"), output="c,d;a,b")
+    assert result.space == expected.space
+    assert result.dtype == expected.dtype
+    assert_allclose(result.storage.data, expected.storage.data)
+
+
 def test_contract_binary_conjugation_matches_primitive():
     a = space(U1Irrep, {0: 2})
     x = space(U1Irrep, {0: 3})
@@ -1524,7 +1567,13 @@ def test_ncon_default_output_sorts_negative_labels_within_each_side():
     assert_allclose(result.storage.data, expected.storage.data)
 
 
-def test_ncon_custom_order_contracts_all_shared_labels_together():
+def test_ncon_custom_order_contracts_all_shared_labels_together(monkeypatch):
+    import tensor0.operations.contractions.index_notation as notation
+
+    def unexpected_trace(*args, **kwargs):
+        pytest.fail("operands without self-traces should pass directly to the contraction")
+
+    monkeypatch.setattr(notation, "tensortrace", unexpected_trace)
     a = space(U1Irrep, {0: 2})
     x = space(U1Irrep, {0: 3})
     y = space(U1Irrep, {0: 4})
@@ -2715,8 +2764,13 @@ def test_consumer_layout_matches_original_tree_and_all_input_gradients(
     optimized = jax.jit(run)(*inputs)
     expected_target = family not in (Trivial, FermionParity)
     assert bool(targets) == expected_target
+    if expected_target:
+        assert targets[-1] == output
     use_targets = False
-    reference = jax.jit(run)(*inputs)
+    intermediates.clear()
+    # A changed closure is not part of the JIT cache key.
+    reference = jax.jit(lambda *data: run(*data))(*inputs)
+    assert intermediates
     assert_allclose(optimized, reference)
     if expected_target:
         intermediates.clear()
@@ -2802,7 +2856,8 @@ def test_nonabelian_consecutive_consumer_layouts_match_unplanned_tree_and_ad(
     assert len(baseline_stages) == 3
     stages.clear()
     use_targets = True
-    planned = jax.jit(run)(*inputs)
+    planned = jax.jit(lambda *data: run(*data))(*inputs)
+    assert len(stages) == 3
     stages.clear()
     run(*inputs)
     planned_stages = tuple(stages)

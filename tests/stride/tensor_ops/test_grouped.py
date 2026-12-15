@@ -2,15 +2,17 @@
 
 from math import prod
 from types import SimpleNamespace
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tensor0 import _native
 from tensor0._stride import _tensor_ops as _transform
 
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import check_cuda_rejection, native_available
 from tests.stride.support.oracles.grouped import oracle
 
 
@@ -25,16 +27,17 @@ def test_direct_conversion_follows_multiplication():
     with jax.enable_x64():
         layout = SimpleNamespace(subblockstructure=(block((1,), (1,), 0),), total_dim=1)
         groups = (SimpleNamespace(src_indices=(0,), dst_indices=(0,), transform=np.asarray([[1.5]])),)
-        source = jnp.asarray([16777217], dtype=jnp.int32)
-        actual = _transform._strided_grouped_transform(source, layout, layout, jnp.float64, (0,), groups)
-        np.testing.assert_array_equal(actual, [25165825.5])
-        actual = _transform._strided_grouped_transform(source, layout, layout, jnp.float32, (0,), groups)
-        np.testing.assert_array_equal(actual, [25165824])
-        source = source.astype(jnp.float64)
-        actual = _transform._strided_grouped_transform(source, layout, layout, jnp.float32, (0,), groups)
-        np.testing.assert_array_equal(actual, [25165826])
+        for src, dst, expected in ((jnp.int32, jnp.float64, 25165825.5),
+                                   (jnp.int32, jnp.float32, 25165824),
+                                   (jnp.float64, jnp.float32, 25165826)):
+            source = jnp.asarray([16777217], dtype=src)
+            convert = lambda: _transform._strided_grouped_transform(source, layout, layout, dst, (0,), groups)
+            if not check_cuda_rejection(source, convert, result_dtype=dst):
+                np.testing.assert_array_equal(convert(), [expected])
         source = jnp.ones(1, dtype=jnp.float16)
         run = lambda values: _transform._strided_grouped_transform(values, layout, layout, jnp.float32, (0,), groups)
+        if check_cuda_rejection(source, lambda: run(source), result_dtype=jnp.float32):
+            return
         primal, tangent = jax.jvp(run, (source,), (source,))
         assert primal.dtype == tangent.dtype == jnp.float32
         np.testing.assert_array_equal(tangent, [1.5])
@@ -74,6 +77,8 @@ def test_direct_only_repeated_reads_ad_and_no_pack(dtype, batch_shape):
     arguments = (source_layout, destination_layout, source.dtype, (1, 0), groups)
     run = lambda values: _transform._strided_grouped_transform(values, *arguments)
     expected = lambda values: oracle(values, *arguments)
+    if check_cuda_rejection(source, lambda: run(source)):
+        return
     lowered = jax.jit(run).lower(source)
     text = lowered.as_text()
     assert text.count('stablehlo.custom_call') == 1
@@ -87,6 +92,51 @@ def test_direct_only_repeated_reads_ad_and_no_pack(dtype, batch_shape):
     np.testing.assert_array_equal(jax.vjp(run, source)[1](cotangent)[0], jax.vjp(expected, source)[1](cotangent)[0])
 
 
+@pytest.mark.parametrize('src_dtype,dst_dtype', [
+    (jnp.float16, jnp.float32), (jnp.float32, jnp.complex64),
+    (jnp.complex64, jnp.float32), (jnp.complex64, jnp.complex64),
+])
+def test_interleaved_matrix_buckets_preserve_order_batches_and_ad(src_dtype, dst_dtype):
+    blocks = tuple(block((2,), (1,), 2 * i) for i in range(8)) + (
+        block((1,), (1,), 16), block((1,), (1,), 17),
+    )
+    layout = SimpleNamespace(subblockstructure=blocks, total_dim=18)
+    weight = 1j if dst_dtype == jnp.complex64 else 2
+    groups = tuple(SimpleNamespace(src_indices=src, dst_indices=dst, transform=np.asarray(matrix))
+                   for src, dst, matrix in (
+                       ((0, 1), (6, 7), [[1, weight], [-1, 0]]),
+                       ((2, 3), (2,), [[-1, 2]]),
+                       ((4,), (5,), [[-2]]),
+                       ((8, 9), (9, 8), [[2, 1], [1, 0]]),
+                       ((5, 6), (0, 4), [[0, -1], [weight, 1]]),
+                       ((7,), (3, 1), [[2], [-1]]),
+                   ))
+    args = (layout, layout, dst_dtype, (0,), cast(tuple[_native.GenericTransformData, ...], groups))
+    run = lambda x: _transform._strided_grouped_transform(x, *args)
+    reference = lambda x: oracle(x, *args)
+    source = jnp.arange(54, dtype=jnp.float32).reshape(3, 18).astype(src_dtype)
+    if src_dtype == jnp.complex64:
+        source += 1j * source[:, ::-1]
+    if check_cuda_rejection(source, lambda: run(source), result_dtype=dst_dtype):
+        return
+    lowered = jax.jit(run).lower(source)
+    # Two nonadjacent 2x2 matrices share a dot; the width-one 2x2 stays separate.
+    assert lowered.as_text().count('stablehlo.dot_general') == 4
+    expected = reference(source)
+    np.testing.assert_array_equal(lowered.compile()(source), expected)
+    np.testing.assert_array_equal(jax.jit(jax.vmap(run))(source), expected)
+    tangent = source[:, ::-1]
+    np.testing.assert_array_equal(jax.jvp(run, (source,), (tangent,))[1], reference(tangent))
+    cotangent = expected[:, ::-1]
+    graph = jax.make_jaxpr(lambda x, ct: jax.vjp(run, x)[1](ct))(source, cotangent)
+    # Both matrix pack and unpack pullbacks have a single data operand.
+    maps = [eqn for eqn in graph.jaxpr.eqns if eqn.primitive is _transform.accumulation_p
+            and len(eqn.params['records']) > 1]
+    assert len(maps) == 2 and all(len(eqn.invars) == 1 for eqn in maps)
+    np.testing.assert_array_equal(jax.vjp(run, source)[1](cotangent)[0],
+                                  jax.vjp(reference, source)[1](cotangent)[0])
+
+
 def test_multi_tree_pack_conversion_is_unchanged():
     with jax.enable_x64():
         source_layout = SimpleNamespace(subblockstructure=(block((1,), (1,), 0),), total_dim=1)
@@ -94,6 +144,8 @@ def test_multi_tree_pack_conversion_is_unchanged():
         groups = (SimpleNamespace(src_indices=(0,), dst_indices=(0, 1), transform=np.asarray([[1.5], [2.5]])),)
         run = jax.jit(lambda source: _transform._strided_grouped_transform(source, source_layout, destination_layout, jnp.float32, (0,), groups))
         source = jnp.asarray([16777217], dtype=jnp.float64)
+        if check_cuda_rejection(source, lambda: run(source), result_dtype=jnp.float32, op="copy"):
+            return
         np.testing.assert_array_equal(run(source), [25165824, 41943040])
         text = run.lower(source).as_text()
         assert text.count('stablehlo.custom_call') == 2

@@ -37,6 +37,7 @@ from tensor0 import (
     removeunit,
     space,
     tensorcontract,
+    tensortrace,
     transpose,
     to_dense,
     twist,
@@ -44,7 +45,7 @@ from tensor0 import (
 from tensor0._stride import StridedView, add, materialize
 from tensor0._stride import _tensor_ops as _transform
 from tensor0._stride._tensor_ops import _strided_affine_transform, _strided_tree_transform
-from tests.stride.support.availability import native_available
+from tests.stride.support.availability import check_cuda_rejection, native_available
 from tensor0.structure import get_degeneracystructure, get_sectorstructure
 from tests.cases import (
     InaccessibleVectorData,
@@ -53,6 +54,16 @@ from tests.cases import (
     transform_cases,
     zero_based_float_data_for,
 )
+
+
+@pytest.mark.parametrize("sector, sign", [(U1Irrep, 1), (FermionNumber, -1)])
+def test_permute_does_not_require_representable_inversion_charge(sector, sign):
+    bound = 2**63 - 1
+    labels = (-bound, bound, -1, 1)
+    factors = [space(sector, {q if sector == U1Irrep else (q, 1): 1}) for q in labels]
+    tensor = TensorMap(hom(factors, ()), jnp.ones(1))
+    result = permute(tensor, ((2, 1, 0, 3), ()))
+    assert_allclose(result.storage.data, sign * tensor.storage.data)
 
 
 @pytest.fixture
@@ -353,6 +364,8 @@ def test_large_abelian_permute_uses_one_native_stride_call_without_indices(check
             ).storage.data
         )
     )
+    if check_cuda_rejection(source, lambda: run(source)):
+        return
     lowered = run.lower(tensor.storage.data)
     stablehlo = str(lowered.compiler_ir(dialect="stablehlo"))
     compiled = lowered.compile()
@@ -475,19 +488,53 @@ def test_large_su2_permute_uses_pack_matmul_unpack_without_indices():
         assert f"tensor0_stride_{target}_" in stablehlo
     assert "@tensor0_stride1_" not in stablehlo
     assert "signed_permutation" not in stablehlo
-    expected_dots = sum(
-        len(entry.src_indices) > 1 or len(entry.dst_indices) > 1
-        for entry in transformer.generic_data
-    )
-    assert stablehlo.count("stablehlo.dot_general") == expected_dots
+    shapes = {
+        (entry.transform.shape, math.prod(source_layout.subblockstructure[entry.src_indices[0]].sizes))
+        for entry in transformer.generic_data if entry.transform.shape != (1, 1)
+    }
+    assert stablehlo.count("stablehlo.dot_general") == len(shapes)
     assert "stablehlo.gather" not in stablehlo
     assert "stablehlo.scatter" not in stablehlo
+
+
+@pytest.mark.skipif(not native_available(), reason="native CPU stride is unavailable")
+@pytest.mark.parametrize("sector, dimensions", [
+    (SU2Irrep, {0: 1, 1: 1}),
+    (U1SU2Irrep, {(0, 0): 1, (1, 1): 1}),
+])
+def test_bucketed_recoupling_matches_reference_and_roundtrips(sector, dimensions):
+    factor = space(sector, dimensions)
+    target = hom((factor,) * 3, (factor,) * 3)
+    permutation = ((0, 4, 2), (3, 1, 5))
+    destination = target.permute(*permutation)
+    transformer = transforms._treepermuter(target, destination, *permutation)
+    data = _data_for(target)
+    source = jnp.sin(data) + 1j * jnp.cos(data)
+    expected = _apply_generic_reference(
+        jnp.zeros_like(source), source, permutation[0] + permutation[1],
+        transformer.generic_data, get_degeneracystructure(target).subblockstructure,
+        get_degeneracystructure(destination).subblockstructure,
+    )
+    run = jax.jit(lambda value: permute(TensorMap(target, value), permutation))
+    result = run(source)
+    assert_allclose(result.storage.data, expected)
+    assert_allclose(permute(result, permutation).storage.data, source)
+    hlo = run.lower(source).as_text()
+    assert "tensor0_stride_accumulation_" in hlo
+    assert "tensor0_stride_copy_" not in hlo and "tensor0_stride_update_" not in hlo
+    assert "stablehlo.gather" in hlo and "stablehlo.scatter" in hlo
+    assert "unique_indices = true" in hlo
+    dots = hlo.count("stablehlo.dot_general")
+    assert 0 < dots < sum(g.transform.shape != (1, 1) for g in transformer.generic_data)
 
 
 @pytest.mark.skipif(not native_available(), reason="native CPU stride is unavailable")
 def test_large_float16_su2_permute_matches_grouped_reference():
     tensor, permutation = _large_su2_permute_case()
     source = tensor.storage.data.astype(jnp.float16)
+    if check_cuda_rejection(source, lambda: permute(TensorMap(tensor.space, source), permutation),
+                            result_dtype=jnp.float32):
+        return
     lowered = jax.jit(
         lambda value: permute(
             TensorMap(tensor.space, value),
@@ -521,8 +568,51 @@ def test_large_float16_su2_permute_matches_grouped_reference():
     assert_allclose(actual, expected)
 
 
-def test_large_su2_permute_preserves_jvp_vjp_and_batching():
-    tensor, permutation = _large_su2_permute_case()
+def test_grouped_storage_order_preserves_arena_offsets():
+    factor = space(U1Irrep, {0: 2, 1: 2, 2: 2})
+    layout = get_degeneracystructure(hom((factor,), (factor,)))
+    group = cast(transforms._native.GenericTransformData, SimpleNamespace(
+        src_indices=(2, 0, 1), dst_indices=(1, 2, 0), transform=np.eye(3),
+    ))
+
+    def run(source):
+        return _transform._strided_grouped_transform(
+            source, layout, layout, source.dtype, (0, 1), (group,)
+        )
+
+    jaxpr = jax.make_jaxpr(run)(jnp.arange(12, dtype=jnp.float32))
+    pack, unpack = [
+        [(r.source_offset, r.destination_offset) for r in eqn.params["records"]]
+        for eqn in jaxpr.jaxpr.eqns if eqn.primitive is _transform.copy_p
+    ]
+    assert pack == [(0, 4), (4, 8), (8, 0)]
+    assert unpack == [(8, 0), (0, 4), (4, 8)]
+
+
+def test_grouped_index_budget_and_unique_selections():
+    group = SimpleNamespace(src_indices=(0, 1), dst_indices=(1, 0))
+    blocks = tuple(SimpleNamespace(sizes=(2, 3), strides=(6, 2), offset=i) for i in range(2))
+    buckets = {(2, 2, 6): [group]}
+    indices = _transform._grouped_indices(buckets, blocks, blocks, (0, 1))
+    assert indices is not None
+    assert all(table.dtype == np.int32 for table in indices)
+    np.testing.assert_array_equal(indices[0], np.arange(12).reshape(6, 2).T.ravel())
+    np.testing.assert_array_equal(indices[1], indices[0].reshape(2, 6)[::-1].ravel())
+    assert _transform._grouped_indices({(2, 2, 7): [group]}, blocks, blocks, (0, 1)) is None
+    for field in ("src_indices", "dst_indices"):
+        repeated = SimpleNamespace(**{**vars(group), field: (0, 0)})
+        assert _transform._grouped_indices({(2, 2, 6): [repeated]}, blocks, blocks, (0, 1)) is None
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_grouped_su2_permute_preserves_jvp_vjp_and_batching(indexed):
+    if indexed:
+        factor = space(SU2Irrep, {0: 2, 1: 1})
+        target = hom((factor,) * 3, (factor,) * 3)
+        tensor = TensorMap(target, jnp.sin(_data_for(target)))
+        permutation = ((0, 4, 2), (3, 1, 5))
+    else:
+        tensor, permutation = _large_su2_permute_case()
     destination = tensor.space.permute(*permutation)
     transformer = transforms._treepermuter(
         tensor.space,
@@ -567,6 +657,11 @@ def test_large_su2_permute_preserves_jvp_vjp_and_batching():
     assert_allclose(actual_tangent, expected_tangent)
     assert_allclose(pullback(cotangent)[0], baseline_pullback(cotangent)[0])
     assert_allclose(jax.jit(jax.vmap(run))(batch), jnp.stack((expected, 2 * expected)))
+    if indexed:
+        assert "stablehlo.gather" in jax.jit(run).lower(source).as_text()
+        gradient = jax.grad(lambda x: jnp.sum(run(x) ** 2))
+        _, curvature = jax.jvp(jax.jit(gradient), (source,), (tangent,))
+        assert_allclose(curvature, baseline_pullback(2 * expected_tangent)[0])
 
 
 def test_large_complex_su2_permute_matches_pack_matmul_unpack_reference():
@@ -749,7 +844,8 @@ def test_index_transform_preserves_existing_dtype_rules():
         hom((u1_left, u1_right), ()),
         jnp.arange(6, dtype=jnp.float16),
     )
-    assert permute(u1_tensor, ((1,), (0,))).storage.data.dtype == jnp.float16
+    if not check_cuda_rejection(u1_tensor.storage.data, lambda: permute(u1_tensor, ((1,), (0,)))):
+        assert permute(u1_tensor, ((1,), (0,))).storage.data.dtype == jnp.float16
 
     half = space(SU2Irrep, {1: 1})
     su2_source = hom((half, half, half, half), ())
@@ -763,7 +859,9 @@ def test_index_transform_preserves_existing_dtype_rules():
         jnp.asarray([1 + 2j, 3 + 4j], dtype=jnp.complex64),
     )
 
-    assert permute(float_tensor, permutation).storage.data.dtype == jnp.float32
+    if not check_cuda_rejection(float_tensor.storage.data, lambda: permute(float_tensor, permutation),
+                                result_dtype=jnp.float32, op="copy"):
+        assert permute(float_tensor, permutation).storage.data.dtype == jnp.float32
     assert permute(complex_tensor, permutation).storage.data.dtype == jnp.complex64
 
 
@@ -834,6 +932,45 @@ def test_twist_passes_the_cached_sectorstructure_to_native(monkeypatch):
     assert seen_structure is expected
 
 
+@pytest.mark.parametrize("dtype,value,expected_dtype,x64", [
+    (jnp.bool_, True, jnp.int8, False),
+    (jnp.uint8, 255, jnp.int16, False),
+    (jnp.uint16, 65535, jnp.int32, False),
+    (jnp.uint32, 2**32 - 1, jnp.int64, True),
+    (jnp.int32, 2**24 + 1, jnp.int32, False),
+    (jnp.int64, 2**53 + 1, jnp.int64, True),
+])
+def test_fermionic_integer_signs_are_exact(dtype, value, expected_dtype, x64):
+    odd = space(FermionParity, {1: 1})
+    target = hom((odd,), (odd,))
+
+    def signs(data):
+        x = TensorMap(target, data)
+        return (twist(x, 0), flip(x, 1), permute(x, ((1,), (0,))),
+                tensortrace(x, axes=((0,), (1,)), output=((), ())))
+
+    with jax.enable_x64(x64):
+        data = jnp.array([value], dtype=dtype)
+        if check_cuda_rejection(data, lambda: twist(TensorMap(target, data), 0), result_dtype=expected_dtype):
+            return
+        for run in (signs, jax.jit(signs)):
+            for result in run(data):
+                assert result.dtype == expected_dtype
+                np.testing.assert_array_equal(result.storage.data, [-int(value)])
+        unchanged = flip(TensorMap(target, data), 0)
+        assert unchanged.dtype == data.dtype
+        np.testing.assert_array_equal(unchanged.storage.data, data)
+
+
+@pytest.mark.parametrize("dtype,x64", [(jnp.uint32, False), (jnp.uint64, True)])
+def test_fermionic_sign_requires_representable_signed_dtype(dtype, x64):
+    odd = space(FermionParity, {1: 1})
+    with jax.enable_x64(x64):
+        tensor = TensorMap(hom((odd,), (odd,)), jnp.ones(1, dtype=dtype))
+        with pytest.raises(TypeError, match="wider signed dtype"):
+            twist(tensor, 0)
+
+
 def test_twist_layout_cancellation_bypasses_degeneracy_lookup(monkeypatch):
     factor = space(FermionParity, {0: 1, 1: 1})
     target = hom((factor,), (factor,))
@@ -902,6 +1039,8 @@ def test_twist_and_flip_each_lower_as_one_complete_native_map(checked_affine_des
     )
 
     for operation in operations:
+        if check_cuda_rejection(source, lambda: operation(source)):
+            continue
         lowered = operation.lower(source)
         stablehlo = str(lowered.compiler_ir("stablehlo"))
         compiled = lowered.compile()
@@ -1173,6 +1312,8 @@ def test_su2_multitree_scalar_flip_preserves_float16_and_roundtrips():
     half = space(SU2Irrep, {1: 1})
     target = hom((half, half, half, half), ())
     tensor = TensorMap(target, jnp.array([1.0, 2.0], dtype=jnp.float16))
+    if check_cuda_rejection(tensor.storage.data, lambda: flip(tensor, (0, 2))):
+        return
 
     result = flip(tensor, (0, 2))
     restored = flip(result, (0, 2), inv=True)
@@ -1932,6 +2073,8 @@ def test_abelian_tree_metadata_numerics_and_source_ad(sector, dtype, batch_shape
         source = (jnp.arange(math.prod(batch_shape) * source_size) % 5).astype(dtype).reshape((*batch_shape, source_size))
         if dtype.startswith("complex"):
             source = source + 1j * (source - 2)
+        if check_cuda_rejection(source, lambda: execute(source)):
+            return
         tangent = jnp.ones_like(source)
         for actual, expected in zip(jax.jit(lambda values: jax.jvp(execute, (values,), (tangent,)))(source),
                                     jax.jvp(oracle, (source,), (tangent,)), strict=True):
