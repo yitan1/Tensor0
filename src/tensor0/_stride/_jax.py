@@ -4,6 +4,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax._src import dispatch
 from jax.extend import core
 from jax.experimental.custom_partitioning import custom_partitioning
@@ -40,25 +41,33 @@ def _partitioned_copy(source, records, output_size, dtype, platform):
     return _copy(source, records=records, output_size=output_size, dtype=dtype, platform=platform)
 
 
-def _partition_copy(records, output_size, dtype, platform, mesh, argument_shapes, result_shape):
+def _partition_storage(function, mesh, argument_shapes, result_shape):
     source_sharding = _batch_storage_sharding(argument_shapes[0])
     _batch_storage_sharding(result_shape)
-    return (mesh, partial(_copy, records=records, output_size=output_size, dtype=dtype, platform=platform),
-            source_sharding, (source_sharding,))
+    coefficients = _coefficient_shardings(mesh, source_sharding, argument_shapes[1:])
+    return mesh, function, source_sharding, (source_sharding, *coefficients)
 
 
-def _infer_copy_sharding(records, output_size, dtype, platform, mesh, argument_shapes, result_shape):
+# JAX prepends each operation's static arguments to the common callback signature.
+def _infer_storage_sharding(*args):
+    *_, mesh, argument_shapes, result_shape = args
     return _batch_storage_sharding(argument_shapes[0])
 
 
-def _propagate_copy_sharding(records, output_size, dtype, platform, mesh, user_shape):
+def _propagate_storage_sharding(*args):
+    *_, mesh, user_shape = args
     return _batch_storage_sharding(user_shape)
+
+
+def _partition_copy(records, output_size, dtype, platform, mesh, argument_shapes, result_shape):
+    function = partial(_copy, records=records, output_size=output_size, dtype=dtype, platform=platform)
+    return _partition_storage(function, mesh, argument_shapes, result_shape)
 
 
 _partitioned_copy.def_partition(
     partition=_partition_copy,
-    infer_sharding_from_operands=_infer_copy_sharding,
-    propagate_user_sharding=_propagate_copy_sharding,
+    infer_sharding_from_operands=_infer_storage_sharding,
+    propagate_user_sharding=_propagate_storage_sharding,
     sharding_rule="... source -> ... result",
 )
 
@@ -85,35 +94,30 @@ def _partitioned_reduction(records, output_shapes, reduction_axes, output_size, 
 
 def _partition_reduction(records, output_shapes, reduction_axes, output_size, dtype,
                          coefficient_records, platform, mesh, argument_shapes, result_shape):
-    source_sharding = _batch_storage_sharding(argument_shapes[0])
-    _batch_storage_sharding(result_shape)
-    coefficient_shardings = _coefficient_shardings(mesh, source_sharding, argument_shapes[1:])
-    return (mesh, partial(_reduction, records=records, output_shapes=output_shapes,
-                          reduction_axes=reduction_axes, output_size=output_size, dtype=dtype,
-                          coefficient_records=coefficient_records, platform=platform),
-            source_sharding, (source_sharding, *coefficient_shardings))
+    function = partial(_reduction, records=records, output_shapes=output_shapes,
+                       reduction_axes=reduction_axes, output_size=output_size, dtype=dtype,
+                       coefficient_records=coefficient_records, platform=platform)
+    return _partition_storage(function, mesh, argument_shapes, result_shape)
 
 
-def _infer_reduction_sharding(records, output_shapes, reduction_axes, output_size, dtype,
-                              coefficient_records, platform, mesh, argument_shapes, result_shape):
-    return _batch_storage_sharding(argument_shapes[0])
+def _coefficient_sharding_rule(*args, storage_axes=("source",)):
+    from jaxlib.mlir import ir
 
-
-def _propagate_reduction_sharding(records, output_shapes, reduction_axes, output_size, dtype,
-                                  coefficient_records, platform, mesh, user_shape):
-    return _batch_storage_sharding(user_shape)
-
-
-def _reduction_sharding_rule(records, output_shapes, reduction_axes, output_size, dtype,
-                             coefficient_records, platform, mesh, value_types, result_types):
-    return _coefficient_sharding_rule(value_types)
+    *_, mesh, value_types, result_types = args
+    shapes = tuple(tuple(ir.RankedTensorType(value).shape) for value in value_types)
+    storage_count = len(storage_axes)
+    batch_axes = tuple(f"batch{axis}" for axis in range(len(shapes[storage_count - 1]) - 1))
+    operands = [" ".join((*batch_axes, storage)) for storage in storage_axes]
+    for index, shape in enumerate(shapes[storage_count:]):
+        operands.append("" if not shape else f"shared{index}" if shape == (1,) else " ".join(batch_axes))
+    return f"{', '.join(operands)} -> {' '.join((*batch_axes, 'result'))}"
 
 
 _partitioned_reduction.def_partition(
     partition=_partition_reduction,
-    infer_sharding_from_operands=_infer_reduction_sharding,
-    propagate_user_sharding=_propagate_reduction_sharding,
-    sharding_rule=_reduction_sharding_rule,
+    infer_sharding_from_operands=_infer_storage_sharding,
+    propagate_user_sharding=_propagate_storage_sharding,
+    sharding_rule=_coefficient_sharding_rule,
 )
 
 
@@ -139,44 +143,19 @@ def _partitioned_accumulation(records, output_size, dtype, coefficient_records, 
                          outputs_disjoint=outputs_disjoint, platform=platform)
 
 
-def _partition_accumulation(records, output_size, dtype, coefficient_records, outputs_disjoint, platform, mesh, argument_shapes, result_shape):
-    source_sharding = _batch_storage_sharding(argument_shapes[0])
-    _batch_storage_sharding(result_shape)
-    coefficient_shardings = _coefficient_shardings(mesh, source_sharding, argument_shapes[1:])
-    return (mesh, partial(_accumulation, records=records, output_size=output_size,
-                          dtype=dtype, coefficient_records=coefficient_records,
-                          outputs_disjoint=outputs_disjoint, platform=platform),
-            source_sharding, (source_sharding, *coefficient_shardings))
-
-
-def _infer_accumulation_sharding(records, output_size, dtype, coefficient_records, outputs_disjoint, platform, mesh, argument_shapes, result_shape):
-    return _batch_storage_sharding(argument_shapes[0])
-
-
-def _propagate_accumulation_sharding(records, output_size, dtype, coefficient_records, outputs_disjoint, platform, mesh, user_shape):
-    return _batch_storage_sharding(user_shape)
-
-
-def _accumulation_sharding_rule(records, output_size, dtype, coefficient_records, outputs_disjoint, platform, mesh, value_types, result_types):
-    return _coefficient_sharding_rule(value_types)
-
-
-def _coefficient_sharding_rule(value_types):
-    from jaxlib.mlir import ir
-
-    shapes = tuple(tuple(ir.RankedTensorType(value).shape) for value in value_types)
-    batch_axes = tuple(f"batch{axis}" for axis in range(len(shapes[0]) - 1))
-    operands = [" ".join((*batch_axes, "source"))]
-    for index, shape in enumerate(shapes[1:]):
-        operands.append("" if not shape else f"shared{index}" if shape == (1,) else " ".join(batch_axes))
-    return f"{', '.join(operands)} -> {' '.join((*batch_axes, 'result'))}"
+def _partition_accumulation(records, output_size, dtype, coefficient_records, outputs_disjoint,
+                            platform, mesh, argument_shapes, result_shape):
+    function = partial(_accumulation, records=records, output_size=output_size, dtype=dtype,
+                       coefficient_records=coefficient_records, outputs_disjoint=outputs_disjoint,
+                       platform=platform)
+    return _partition_storage(function, mesh, argument_shapes, result_shape)
 
 
 _partitioned_accumulation.def_partition(
     partition=_partition_accumulation,
-    infer_sharding_from_operands=_infer_accumulation_sharding,
-    propagate_user_sharding=_propagate_accumulation_sharding,
-    sharding_rule=_accumulation_sharding_rule,
+    infer_sharding_from_operands=_infer_storage_sharding,
+    propagate_user_sharding=_propagate_storage_sharding,
+    sharding_rule=_coefficient_sharding_rule,
 )
 
 
@@ -185,82 +164,33 @@ def _require_inexact_ad_dtypes(*dtypes):
         raise NotImplementedError("native AD supports F16/BF16/F32/F64/C64/C128 differentiated operands")
 
 
-def _accumulation_jvp(primals, tangents, *, records, output_size, dtype, coefficient_records=(),
-                      outputs_disjoint=False, sources_disjoint=False):
-    source, *coefficients = primals
-    source_tangent, *coefficient_tangents = tangents
-    parameters = dict(records=records, output_size=output_size, dtype=dtype,
-                      coefficient_records=coefficient_records, outputs_disjoint=outputs_disjoint,
-                      sources_disjoint=sources_disjoint)
-    primal = accumulation_p.bind(*primals, **parameters)
-    if not jnp.issubdtype(primal.dtype, jnp.inexact):
-        return primal, ad.Zero(jax.typeof(primal).to_tangent_aval())
-    if not isinstance(source_tangent, ad.Zero):
-        _require_inexact_ad_dtypes(source.dtype, dtype)
-    if any(not isinstance(value, ad.Zero) for value in coefficient_tangents):
-        _require_inexact_ad_dtypes(dtype,
-            *(value.dtype for value, direction in zip(coefficients, coefficient_tangents, strict=True)
-              if not isinstance(direction, ad.Zero)))
-    tangent = None
-    if not isinstance(source_tangent, ad.Zero):
-        tangent = accumulation_p.bind(source_tangent, *coefficients, **parameters)
-    active = tuple((record, value) for record, value in zip(coefficient_records, coefficient_tangents, strict=True)
-                   if not isinstance(value, ad.Zero))
-    if active:
-        contribution = accumulation_p.bind(
-            source, *(value for _, value in active), records=tuple(records[index] for index, _ in active),
-            coefficient_records=tuple(range(len(active))), output_size=output_size, dtype=dtype,
-            outputs_disjoint=outputs_disjoint, sources_disjoint=sources_disjoint,
-        )
-        tangent = contribution if tangent is None else tangent + contribution
-    if tangent is None:
-        tangent = ad.Zero(jax.typeof(primal).to_tangent_aval())
-    return primal, tangent
+def _source_gradient(source, *coefficients, records, dtype, **parameters):
+    # Only repeated reads need wider partial sums. Disjoint maps write once;
+    # a single supported record can repeat addresses through zero strides.
+    accumulator = dtype
+    if dtype in (jnp.float16, jnp.bfloat16) and not parameters.get("outputs_disjoint"):
+        if len(records) > 1 or any(
+            size > 1 and stride == 0 for record in records
+            for size, stride in zip(record.logical_shape, record.destination_strides, strict=True)
+        ):
+            accumulator = jnp.dtype(jnp.float32)
+            # Widen the small factors, not the full source buffer, before multiplying.
+            coefficients = tuple(c.astype(accumulator) if c.dtype in (jnp.float16, jnp.bfloat16)
+                                 else c for c in coefficients)
+    result = accumulation_p.bind(source, *coefficients, records=records, dtype=accumulator, **parameters)
+    return result.astype(dtype)
 
 
-def _accumulation_transpose(cotangent, source, *coefficients, records, output_size, dtype,
-                            coefficient_records=(), outputs_disjoint=False, sources_disjoint=False):
-    # Each proof applies to its own side: injective within records and
-    # nonoverlapping across records. Reversing the maps swaps the proofs.
-    source_active = ad.is_undefined_primal(source)
-    active = tuple(ad.is_undefined_primal(value) for value in coefficients)
-    source_aval = source.aval if source_active else jax.typeof(source)
-    coefficient_avals = tuple(value.aval if undefined else jax.typeof(value)
-                             for value, undefined in zip(coefficients, active, strict=True))
-    if source_active:
-        _require_inexact_ad_dtypes(source_aval.dtype, dtype)
-    if any(active):
-        _require_inexact_ad_dtypes(dtype,
-            *(value.dtype for value, undefined in zip(coefficient_avals, active, strict=True) if undefined))
-    if isinstance(cotangent, ad.Zero):
-        return [ad.Zero(source_aval.to_ct_aval()) if source_active else None,
-                *(ad.Zero(value.to_ct_aval()) if undefined else None
-                  for value, undefined in zip(coefficient_avals, active, strict=True))]
-    if source_active and any(active):
-        raise NotImplementedError("accumulation transpose requires a known source or known coefficients")
-    source_gradient = None
-    if source_active:
-        reverse_records = tuple(AffineRecord(
-            record.logical_shape, record.destination_strides, record.destination_offset,
-            record.source_strides, record.source_offset,
-        ) for record in records)
-        cotangent = cotangent.astype(jnp.promote_types(cotangent.dtype, source_aval.dtype))
-        source_gradient = accumulation_p.bind(
-            cotangent, *coefficients, records=reverse_records, coefficient_records=coefficient_records,
-            output_size=source_aval.shape[-1], dtype=source_aval.dtype,
-            outputs_disjoint=sources_disjoint, sources_disjoint=outputs_disjoint,
-        )
-    coefficient_gradients = []
-    for index, value, undefined in zip(coefficient_records, coefficient_avals, active, strict=True):
-        if not undefined:
-            coefficient_gradients.append(None)
-            continue
-        gradient = dot_p.bind(source, cotangent.astype(jnp.promote_types(cotangent.dtype, value.dtype)),
-                              records=(records[index],), conjugate_left=False, dtype=value.dtype)
-        if value.shape in ((), (1,)):
-            gradient = jnp.sum(gradient).reshape(value.shape)
-        coefficient_gradients.append(gradient)
-    return [source_gradient, *coefficient_gradients]
+def _coefficient_gradient(source, cotangent, records, aval, *, reverse=False):
+    # Dot's result dtype controls accumulation, not multiplication. Widen one
+    # operand too, and round only after summing shared batch contributions.
+    dtype = jnp.dtype(jnp.float32) if aval.dtype in (jnp.float16, jnp.bfloat16) else aval.dtype
+    cotangent = cotangent.astype(jnp.promote_types(cotangent.dtype, dtype))
+    left, right = (cotangent, source) if reverse else (source, cotangent)
+    gradient = dot_p.bind(left, right, records=records, conjugate_left=False, dtype=dtype)
+    if aval.shape in ((), (1,)):
+        gradient = jnp.sum(gradient).reshape(aval.shape)
+    return gradient.astype(aval.dtype)
 
 
 def _update(source, base, alpha, beta, *, records, platform="cpu"):
@@ -268,7 +198,7 @@ def _update(source, base, alpha, beta, *, records, platform="cpu"):
     return execute_update(source, base, alpha, beta, layout=layout, platform=platform)
 
 
-def _update_abstract(source, base, alpha, beta, *, records):
+def _update_abstract(source, base, alpha, beta, *, records, sources_disjoint=False):
     _batch_storage_sharding(source)
     _batch_storage_sharding(base)
     return base.update(weak_type=False)
@@ -293,26 +223,11 @@ def _infer_update_sharding(records, platform, mesh, argument_shapes, result_shap
     return _batch_storage_sharding(argument_shapes[1])
 
 
-def _propagate_update_sharding(records, platform, mesh, user_shape):
-    return _batch_storage_sharding(user_shape)
-
-
-def _update_sharding_rule(records, platform, mesh, value_types, result_types):
-    from jaxlib.mlir import ir
-
-    shapes = tuple(tuple(ir.RankedTensorType(value).shape) for value in value_types)
-    batch_axes = tuple(f"batch{axis}" for axis in range(len(shapes[1]) - 1))
-    operands = [" ".join((*batch_axes, storage)) for storage in ("source", "result")]
-    for index, shape in enumerate(shapes[2:]):
-        operands.append("" if not shape else f"shared{index}" if shape == (1,) else " ".join(batch_axes))
-    return f"{', '.join(operands)} -> {' '.join((*batch_axes, 'result'))}"
-
-
 _partitioned_update.def_partition(
     partition=_partition_update,
     infer_sharding_from_operands=_infer_update_sharding,
-    propagate_user_sharding=_propagate_update_sharding,
-    sharding_rule=_update_sharding_rule,
+    propagate_user_sharding=_propagate_storage_sharding,
+    sharding_rule=partial(_coefficient_sharding_rule, storage_axes=("source", "result")),
 )
 
 
@@ -402,7 +317,7 @@ def _dot_transpose(cotangent, left, right, *, records, conjugate_left, dtype=Non
     result_aval = left.aval if left_active else right.aval
     cotangent = cotangent.astype(jnp.promote_types(cotangent.dtype, result_aval.dtype))
     factor = jnp.conj(cotangent) if conjugate_left and right_active else cotangent
-    gradient = accumulation_p.bind(
+    gradient = _source_gradient(
         source, *((factor,) * len(records)), records=records,
         coefficient_records=tuple(range(len(records))),
         output_size=result_aval.shape[-1], dtype=result_aval.dtype,
@@ -446,14 +361,12 @@ def _jvp(primitive, primals, tangents, **parameters):
     if not isinstance(source_tangent, ad.Zero):
         tangent = primitive.bind(source_tangent, *coefficients, **parameters)
     if active:
-        contribution = primitive.bind(
-            source, *(value for _, value in active),
-            records=tuple(parameters["records"][index] for index, _ in active),
-            output_shapes=tuple(parameters["output_shapes"][index] for index, _ in active),
-            reduction_axes=tuple(parameters["reduction_axes"][index] for index, _ in active),
-            coefficient_records=tuple(range(len(active))),
-            output_size=parameters["output_size"], dtype=parameters["dtype"],
-        )
+        selected = parameters.copy()
+        for key in ("records", "output_shapes", "reduction_axes"):
+            if key in parameters:
+                selected[key] = tuple(parameters[key][index] for index, _ in active)
+        selected["coefficient_records"] = tuple(range(len(active)))
+        contribution = primitive.bind(source, *(value for _, value in active), **selected)
         tangent = contribution if tangent is None else tangent + contribution
     if tangent is None:
         tangent = ad.Zero(jax.typeof(primal).to_tangent_aval())
@@ -461,7 +374,8 @@ def _jvp(primitive, primals, tangents, **parameters):
 
 
 def _transpose(primitive, cotangent, source, *coefficients, records, output_size, dtype,
-               output_shapes=None, reduction_axes=None, coefficient_records=()):
+               output_shapes=None, reduction_axes=None, coefficient_records=(), sources_disjoint=False,
+               outputs_disjoint=False):
     source_active = ad.is_undefined_primal(source)
     active = tuple(ad.is_undefined_primal(value) for value in coefficients)
     if not source_active and not any(active):
@@ -479,17 +393,19 @@ def _transpose(primitive, cotangent, source, *coefficients, records, output_size
                 *(ad.Zero(value.to_ct_aval()) if undefined else None
                   for value, undefined in zip(coefficient_avals, active, strict=True))]
     if source_active and any(active):
-        raise NotImplementedError("reduction transpose requires a known source or known coefficients")
-    if reduction_axes is None:
-        reduction_axes = tuple((False,) * len(record.logical_shape) for record in records)
+        operation = "accumulation" if primitive is accumulation_p else "reduction"
+        raise NotImplementedError(f"{operation} transpose requires a known source or known coefficients")
     reverse_records = []
-    for record, axes in zip(records, reduction_axes, strict=True):
-        read_strides = tuple(0 if reduced else stride for reduced, stride in zip(
-            axes, record.destination_strides, strict=True))
-        reverse_records.append(AffineRecord(
-            record.logical_shape, read_strides, record.destination_offset,
-            record.source_strides, record.source_offset,
-        ))
+    if source_active or primitive is reduction_p:
+        for index, record in enumerate(records):
+            read_strides = record.destination_strides
+            if reduction_axes is not None:
+                read_strides = tuple(0 if reduced else stride for reduced, stride in zip(
+                    reduction_axes[index], read_strides, strict=True))
+            reverse_records.append(AffineRecord(
+                record.logical_shape, read_strides, record.destination_offset,
+                record.source_strides, record.source_offset,
+            ))
     source_gradient = None
     if source_active:
         if primitive is copy_p:
@@ -498,20 +414,20 @@ def _transpose(primitive, cotangent, source, *coefficients, records, output_size
             cotangent = cotangent.astype(source_aval.dtype)
         else:
             cotangent = cotangent.astype(jnp.promote_types(cotangent.dtype, source_aval.dtype))
-        source_gradient = accumulation_p.bind(
+        source_gradient = _source_gradient(
             cotangent, *coefficients, coefficient_records=coefficient_records,
             records=tuple(reverse_records), output_size=source_aval.shape[-1], dtype=source_aval.dtype,
+            outputs_disjoint=sources_disjoint, sources_disjoint=outputs_disjoint,
         )
     coefficient_gradients = []
     for index, value, undefined in zip(coefficient_records, coefficient_avals, active, strict=True):
         if not undefined:
             coefficient_gradients.append(None)
             continue
-        gradient = dot_p.bind(cotangent.astype(jnp.promote_types(cotangent.dtype, value.dtype)), source,
-                              records=(reverse_records[index],), conjugate_left=False, dtype=value.dtype)
-        if value.shape in ((), (1,)):
-            gradient = jnp.sum(gradient).reshape(value.shape)
-        coefficient_gradients.append(gradient)
+        reverse = primitive is reduction_p
+        record = reverse_records[index] if reverse else records[index]
+        coefficient_gradients.append(_coefficient_gradient(
+            source, cotangent, (record,), value, reverse=reverse))
     return [source_gradient, *coefficient_gradients]
 
 
@@ -553,10 +469,11 @@ def _batch(primitive, arguments, dimensions, **parameters):
     return primitive.bind(source, *coefficients, **parameters), 0
 
 
-def _update_jvp(primals, tangents, *, records):
+def _update_jvp(primals, tangents, **parameters):
+    records = parameters["records"]
     source, base, alpha, beta = primals
     source_tangent, base_tangent, alpha_tangent, beta_tangent = tangents
-    primal = update_p.bind(*primals, records=records)
+    primal = update_p.bind(*primals, **parameters)
     if not jnp.issubdtype(primal.dtype, jnp.inexact):
         return primal, ad.Zero(jax.typeof(primal).to_tangent_aval())
     _require_linear_dtype(source.dtype, base.dtype)
@@ -572,7 +489,7 @@ def _update_jvp(primals, tangents, *, records):
         tangent = update_p.bind(
             ad.instantiate_zeros(source_tangent), ad.instantiate_zeros(base_tangent),
             jnp.int32(0) if source_zero else alpha, jnp.int32(0) if base_zero else beta,
-            records=records,
+            **parameters,
         )
     if active_coefficients:
         base_records = tuple(AffineRecord(
@@ -593,7 +510,7 @@ def _update_jvp(primals, tangents, *, records):
     return primal, tangent
 
 
-def _update_transpose(cotangent, source, base, alpha, beta, *, records):
+def _update_transpose(cotangent, source, base, alpha, beta, *, records, sources_disjoint=False):
     arguments = (source, base, alpha, beta)
     active = tuple(ad.is_undefined_primal(value) for value in arguments)
     source_active, base_active, alpha_active, beta_active = active
@@ -621,9 +538,13 @@ def _update_transpose(cotangent, source, base, alpha, beta, *, records):
             record.logical_shape, record.destination_strides, record.destination_offset,
             record.source_strides, record.source_offset,
         ) for record in records)
-        source_gradient = accumulation_p.bind(
-            cotangent, *((alpha,) * len(records)), coefficient_records=tuple(range(len(records))),
-            records=reverse_records,
+        # Only inspect host literals. Dynamic coefficients must remain operands
+        # for higher derivatives, even when their current value is one.
+        unit = isinstance(alpha, (np.ndarray, np.generic)) and alpha.ndim == 0 and alpha.item() == 1
+        coefficients = () if unit else (alpha,) * len(records)
+        source_gradient = _source_gradient(
+            cotangent, *coefficients, coefficient_records=tuple(range(len(coefficients))),
+            records=reverse_records, outputs_disjoint=sources_disjoint,
             output_size=source_aval.shape[-1], dtype=source_aval.dtype,
         )
     base_gradient = None
@@ -637,17 +558,13 @@ def _update_transpose(cotangent, source, base, alpha, beta, *, records):
         if not undefined:
             coefficient_gradients.append(None)
             continue
-        gradient = dot_p.bind(value, cotangent.astype(jnp.promote_types(cotangent.dtype, aval.dtype)),
-                              records=layouts, conjugate_left=False, dtype=aval.dtype)
-        if aval.shape in ((), (1,)):
-            gradient = jnp.sum(gradient).reshape(aval.shape)
-        coefficient_gradients.append(gradient)
+        coefficient_gradients.append(_coefficient_gradient(value, cotangent, layouts, aval))
     return [source_gradient, base_gradient, *coefficient_gradients]
 
 
-def _update_batch(arguments, dimensions, *, records):
+def _update_batch(arguments, dimensions, **parameters):
     if all(axis is None for axis in dimensions):
-        return update_p.bind(*arguments, records=records), None
+        return update_p.bind(*arguments, **parameters), None
     if any(value.ndim == (axis is not None)
            for value, axis in zip(arguments[:2], dimensions[:2], strict=True)):
         raise ValueError("update storage buffers must have at least one dimension")
@@ -660,7 +577,7 @@ def _update_batch(arguments, dimensions, *, records):
                     batching.bdim_at_front(value, axis, size)
                     for value, axis in zip(arguments[:2], dimensions[:2], strict=True))
     coefficients = _batch_coefficients(arguments[2:], dimensions[2:], size, base)
-    return update_p.bind(source, base, *coefficients, records=records), 0
+    return update_p.bind(source, base, *coefficients, **parameters), 0
 
 
 def _lower(function, context, *arguments, storage_index=0):
@@ -669,7 +586,7 @@ def _lower(function, context, *arguments, storage_index=0):
     return mlir.lower_fun(function, multiple_results=False)(context, *arguments)
 
 
-def _lower_copy(context, source, *, platform="cpu", **parameters):
+def _lower_copy(context, source, *, sources_disjoint=False, platform="cpu", **parameters):
     function = partial(_partitioned_copy, platform=platform, **parameters)
     return _lower(function, context, source)
 
@@ -694,7 +611,7 @@ def _lower_reduction(context, *arguments, records, output_shapes, reduction_axes
     return _lower(function, context, *arguments)
 
 
-def _lower_update(context, *arguments, records, platform="cpu"):
+def _lower_update(context, *arguments, records, sources_disjoint=False, platform="cpu"):
     function = partial(_partitioned_update, records=records, platform=platform)
     return _lower(function, context, *arguments, storage_index=1)
 
@@ -709,9 +626,10 @@ for primitive, lowering in (
         (dot_p, _lower_dot), (accumulation_p, _lower_accumulation)):
     primitive.def_impl(partial(xla.apply_primitive, primitive))
     mlir.register_lowering(primitive, lowering, platform="cpu")
+    mlir.register_lowering(primitive, partial(lowering, platform="cuda"), platform="cuda")
     dispatch.prim_requires_devices_during_lowering.add(primitive)
 
-for primitive in (copy_p, reduction_p):
+for primitive in (copy_p, reduction_p, accumulation_p):
     primitive.def_abstract_eval(_storage_abstract)
     ad.primitive_jvps[primitive] = partial(_jvp, primitive)
     ad.primitive_transposes[primitive] = partial(_transpose, primitive)
@@ -726,20 +644,3 @@ dot_p.def_abstract_eval(_dot_abstract)
 ad.primitive_jvps[dot_p] = _dot_jvp
 ad.primitive_transposes[dot_p] = _dot_transpose
 batching.primitive_batchers[dot_p] = _dot_batch
-
-accumulation_p.def_abstract_eval(_storage_abstract)
-ad.primitive_jvps[accumulation_p] = _accumulation_jvp
-ad.primitive_transposes[accumulation_p] = _accumulation_transpose
-batching.primitive_batchers[accumulation_p] = partial(_batch, accumulation_p)
-
-
-mlir.register_lowering(copy_p, partial(_lower_copy, platform="cuda"), platform="cuda")
-
-
-mlir.register_lowering(reduction_p, partial(_lower_reduction, platform="cuda"), platform="cuda")
-
-mlir.register_lowering(update_p, partial(_lower_update, platform="cuda"), platform="cuda")
-
-mlir.register_lowering(accumulation_p, partial(_lower_accumulation, platform="cuda"), platform="cuda")
-
-mlir.register_lowering(dot_p, partial(_lower_dot, platform="cuda"), platform="cuda")

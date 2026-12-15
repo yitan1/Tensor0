@@ -484,6 +484,22 @@ def test_broadcast_pullback_accumulates_repeated_reads(complex_output):
 
 
 @pytest.mark.skipif(not native_available(), reason='native CPU stride unavailable')
+@pytest.mark.parametrize("dtype,large", [(jnp.float16, 2048), (jnp.bfloat16, 256)])
+def test_repeated_source_pullback_preserves_residual_between_records(dtype, large):
+    records = tuple(AffineRecord((1,), (1,), 0, (1,), i) for i in range(3))
+    source = jnp.ones(1, dtype=dtype)
+
+    def run(x):
+        return accumulation_p.bind(x, records=records, output_size=3, dtype=x.dtype,
+                                   outputs_disjoint=True)
+
+    cotangent = jnp.array([large, 1, -large], dtype=dtype)
+    gradient, = jax.jit(jax.linear_transpose(run, source))(cotangent)
+    assert gradient.dtype == source.dtype
+    np.testing.assert_array_equal(gradient, [1])
+
+
+@pytest.mark.skipif(not native_available(), reason='native CPU stride unavailable')
 def test_mixed_repeated_source_reduction_differentials():
     count, width = 1024, 16
     record = AffineRecord((count, width), (1, 0), 0, (1, 0), 0)

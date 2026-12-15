@@ -889,6 +889,45 @@ def test_f16_fused_reduction_avoids_intermediate_storage_rounding():
     np.testing.assert_array_equal(fused, [1.5])
 
 
+@pytest.mark.skipif(not native_available(), reason="native CPU stride unavailable")
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
+@pytest.mark.parametrize("operation", ["copy", "dot", "add", "sum"])
+def test_broadcast_pullback_accumulates_all_repeated_reads(dtype, operation):
+    n = 4096
+    source = jnp.ones(1, dtype=dtype)
+    ones = StridedView.from_dense(jnp.ones(n, dtype=dtype), (n,))
+
+    def run(values):
+        repeated = StridedView(values, (n,), (0,), 0)
+        if operation == "copy":
+            return materialize(repeated)
+        if operation == "add":
+            return add(ones, repeated).data
+        if operation == "dot":
+            return dotu(repeated, ones, dtype=jnp.float32)
+        return reduce_sum(repeated, dtype=jnp.float32)
+
+    primal, pullback = jax.vjp(run, source)
+    gradient, = jax.jit(pullback)(jnp.ones_like(primal))
+    assert gradient.dtype == source.dtype
+    np.testing.assert_array_equal(gradient, [n])
+
+
+@pytest.mark.skipif(not native_available(), reason="native CPU stride unavailable")
+def test_low_precision_pullbacks_avoid_half_product_overflow():
+    view = StridedView.from_dense(jnp.array([40000, -40000, 1], jnp.float16), (3,))
+    run = lambda factor: scale(view, factor).data
+    gradient, = jax.vjp(run, jnp.float16(1))[1](jnp.full(3, 2, dtype=jnp.float16))
+    assert gradient.dtype == jnp.float16
+    assert gradient == 2
+
+    source = jnp.ones(1, dtype=jnp.float16)
+    dot = lambda x: dotu(StridedView(x, (3,), (0,), 0), view)
+    gradient, = jax.vjp(dot, source)[1](jnp.float16(2))
+    assert gradient.dtype == source.dtype
+    np.testing.assert_array_equal(gradient, [2])
+
+
 def add_ad_functions(shape, left_strides, left_offset, right_strides, right_offset, alpha, beta):
     left_indices = jnp.asarray([left_offset + sum((index * stride for index, stride in zip(coordinate, left_strides, strict=True))) for coordinate in np.ndindex(shape)], dtype=jnp.int32)
     right_indices = jnp.asarray([right_offset + sum((index * stride for index, stride in zip(coordinate, right_strides, strict=True))) for coordinate in np.ndindex(shape)], dtype=jnp.int32)

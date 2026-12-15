@@ -268,6 +268,31 @@ def test_scaled_discrete_results(operation, dtype, batch_shape):
     check(run, (source, factor))
 
 
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
+@pytest.mark.parametrize("operation", ["accumulation", "reduction", "update"])
+def test_shared_coefficient_gradient_rounds_after_all_batches(dtype, operation):
+    n = 4096
+    source = jnp.ones((2, n), dtype=dtype)
+    record = AffineRecord((n,), (1,), 0, (1,), 0)
+
+    def run(factor):
+        if operation == "update":
+            return update_p.bind(source, jnp.zeros_like(source), factor, jnp.int32(0), records=(record,))
+        params = dict(records=(record,), coefficient_records=(0,), output_size=n, dtype=source.dtype)
+        if operation == "accumulation":
+            return accumulation_p.bind(source, factor, **params)
+        return reduction_p.bind(source, factor, output_shapes=((n,),), reduction_axes=((False,),), **params)
+
+    factor = dtype(1)
+    _, pullback = jax.vjp(run, factor)
+    gradient, = jax.jit(pullback)(source)
+    assert gradient.dtype == factor.dtype
+    assert gradient == 2 * n
+    # The second batch cancels the first except for one contribution.
+    cotangent = source.at[1].set(-1).at[1, 0].set(0)
+    assert jax.linear_transpose(run, factor)(cotangent)[0] == 1
+
+
 def test_data_derivative_uses_the_composed_factor_without_source_prescaling():
     source = jnp.asarray([30000], dtype=jnp.float16)
     direction = jnp.asarray([65504], dtype=jnp.float16)

@@ -517,6 +517,28 @@ def enable_x64():
         yield
 
 
+def test_update_pullback_omits_only_literal_unit_coefficients():
+    records = tuple(AffineRecord((), (), 0, (), i) for i in range(3))
+    source = jnp.ones(1, dtype=jnp.float32)
+    cotangent = jnp.arange(3, dtype=jnp.float32)
+
+    def pullback(ct, alpha):
+        def run(x):
+            return update_p.bind(x, jnp.zeros_like(ct), alpha, np.int32(0), records=records)
+        return jax.linear_transpose(run, source)(ct)[0]
+
+    literal = lambda ct: pullback(ct, np.int32(1))
+    for graph, expected in ((jax.make_jaxpr(literal)(cotangent), ()),
+                            (jax.make_jaxpr(pullback)(cotangent, jnp.float32(1)), (0, 1, 2))):
+        equation, = (eqn for eqn in graph.jaxpr.eqns if eqn.primitive is accumulation_p)
+        assert equation.params['coefficient_records'] == expected
+        assert len(equation.invars) == 1 + len(expected)
+    if native_available():
+        np.testing.assert_array_equal(jax.jit(literal)(cotangent), [3.])
+        derivative = jax.grad(lambda a: pullback(cotangent, a).sum())
+        np.testing.assert_array_equal(jax.jit(derivative)(jnp.float32(1)), 3.)
+
+
 @pytest.mark.usefixtures("enable_x64")
 @pytest.mark.skipif(not native_available(), reason='native CPU stride is unavailable')
 def test_source_gradient_preserves_record_accumulation_order():
