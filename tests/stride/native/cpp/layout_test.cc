@@ -393,6 +393,15 @@ void CheckPlanReuse() {
 }
 
 void CheckLayoutPredicates() {
+  assert(layout::IsCompactSameMapping(MakeRecord({}, {}, {})));
+  assert(layout::IsCompactSameMapping(MakeRecord({0}, {7}, {7})));
+  assert(layout::IsCompactSameMapping(MakeRecord({1}, {7}, {7})));
+  assert(layout::IsCompactSameMapping(MakeRecord({4}, {1}, {1})));
+  assert(!layout::IsCompactSameMapping(MakeRecord({4}, {2}, {2})));
+  assert(!layout::IsCompactSameMapping(MakeRecord({1}, {1}, {2})));
+  assert(!layout::IsCompactSameMapping(MakeRecord({1}, {0}, {0})));
+  assert(!layout::IsCompactSameMapping(MakeRecord({1}, {-1}, {-1})));
+
   const auto compact = WithSortedDimensions(MakeRecord({3, 4}, {4, 1}, {4, 1}));
   assert(layout::IsCompactSameMapping(compact));
   assert(layout::IsContiguousInnerRowsCandidate(compact));

@@ -136,6 +136,16 @@ void CheckParallelUpdate() {
     rejected = true;
   });
   assert(rejected && pool.tasks.empty() && result == original);
+
+  // A queued batch retains only immutable records, not the prepared state.
+  std::weak_ptr lifetime = (*prepared)->record_storage;
+  auto pending = invoke(source.data(), result.data(), batches, batches);
+  prepared->reset();
+  assert(!lifetime.expired());
+  bool ready = false;
+  testing::ObserveCompletion(std::move(pending), ready);
+  pool.run_parallel();
+  assert(ready && lifetime.expired());
 }
 
 void CheckSingletonUpdateAlias() {

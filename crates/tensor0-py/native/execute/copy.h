@@ -120,12 +120,13 @@ template <typename Source, typename Result>
 ffi::Future ExecuteCopy(
     ffi::ThreadPool thread_pool, const std::vector<layout::Record>& records,
     const scalar::Value<Source>* source, scalar::Value<Result>* result,
-    uint64_t source_size, uint64_t output_size, uint64_t batch_count) {
+    uint64_t source_size, uint64_t output_size, uint64_t batch_count,
+    const SharedMapRecords& owner = {}) {
   try {
     auto state = MakeProgramState<CopyProgram<Source, Result>>(
         CopyInit<Result>{result, output_size, CopyCoversOutput(records, output_size)}, source, source_size);
     return ExecuteOwnedMapProgram(thread_pool, records, sizeof(*source), sizeof(*result),
-        output_size, batch_count, {std::move(state), &CopyProgramEntry<Source, Result>()});
+        output_size, batch_count, {std::move(state), &CopyProgramEntry<Source, Result>()}, owner);
   } catch (const std::exception& error) {
     return CompletedFuture(ffi::Error::Internal(std::string("tensor0-native: ") + error.what()));
   } catch (...) {

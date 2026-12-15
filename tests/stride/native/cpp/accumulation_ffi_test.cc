@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <thread>
@@ -68,6 +69,7 @@ void CheckProgramsUnchanged(const Programs& actual, const Programs& expected) {
     const auto& a = actual[index];
     const auto& b = expected[index];
     assert(a.blocks == b.blocks && a.split_costs == b.split_costs);
+    assert(a.work_midpoint == b.work_midpoint);
     assert(a.record.semantic_index == b.record.semantic_index);
     assert(a.record.source_offset == b.record.source_offset);
     assert(a.record.destination_offset == b.record.destination_offset);
@@ -78,6 +80,11 @@ void CheckProgramsUnchanged(const Programs& actual, const Programs& expected) {
 }
 
 void CheckDisjointBranches() {
+  // Separate destination addresses do not make a reduction fiber splittable.
+  const int64_t fibers[] = {1, 131072, 2, 2, 1, 0, 0, 131072, 1, 0, 1, 0, 1, 1, 1, 1};
+  assert(native::InstantiateAccumulation({fibers, std::size(fibers)}, {}, 0).has_value());
+  assert(!native::InstantiateAccumulation({fibers, std::size(fibers)}, {}, 1).has_value());
+
   constexpr int64_t width = 65536, size = 2 * width + 3;
   AccumulationFixture fixture(size, 1);
   fixture.words = {1, size, size, 2,
@@ -147,6 +154,113 @@ void CheckDisjointBranches() {
     for (int index = 0; index < 16384; ++index) {
       assert(batched.output[batch * 16384 + index] == 3 * batched.factors[batch]);
     }
+  }
+}
+
+void CheckFullDisjointWrites() {
+  constexpr int64_t width = 32768, size = width * 2;
+  for (int64_t batches : {1, 3}) {
+    AccumulationFixture fixture(size, batches);
+    fixture.words = {1, size, size, 2,
+        1, 0, 0, width, 1, 2,
+        1, size - 1, 1, width, -1, 2};
+    auto prepared = native::InstantiateAccumulation(
+        {fixture.words.data(), fixture.words.size()}, {&fixture.record, 1}, 1);
+    assert(prepared.has_value());
+    fixture.state = std::move(*prepared);
+    fixture.coefficient.rank = 1;
+    fixture.coefficient.dims = &fixture.factor_count;
+    fixture.factor_count = batches;
+    fixture.coefficient.data = fixture.factors.data();
+    fixture.factors[0] = 0;
+    std::fill_n(fixture.source.begin() + width, width, std::numeric_limits<float>::quiet_NaN());
+    fixture.source[0] = -0.f;
+    for (uint64_t limit : {4, 1}) {
+      Tensor0StrideSetWorkerLimit(limit);
+      std::fill(fixture.output.begin(), fixture.output.end(), 99);
+      bool ready = false;
+      testing::ObserveCompletion(fixture.invoke(), ready);
+      if (limit == 4) {
+        // A complete map needs no synchronous prefill, even for a skipped record.
+        assert(!ready && std::ranges::all_of(fixture.output, [](float x) { return x == 99; }));
+        fixture.pool.run_parallel();
+      }
+      assert(ready && fixture.pool.tasks.empty());
+      for (int64_t i = 0; i < batches * size; ++i) {
+        const float expected = i == 0 ? 0.f : i % 2 == 0 ? 3.f : i < size ? 0.f : 6.f;
+        assert(fixture.output[i] == expected && !std::signbit(fixture.output[i]));
+      }
+    }
+  }
+}
+
+void CheckDominantDisjointRecord() {
+  constexpr int64_t width = 131072, size = width + 4;
+  AccumulationFixture fixture(size, 1);
+  fixture.words = {1, size, size, 2,
+      1, 0, 0, 4, 1, 1,
+      1, size - 1, 4, width, -1, 1};
+  for (int64_t i = 0; i < size; ++i) fixture.source[i] = static_cast<float>(i);
+  auto generic = native::InstantiateAccumulation(
+      {fixture.words.data(), fixture.words.size()}, {&fixture.record, 1});
+  assert(generic.has_value() && (*generic)->AccumulationPrograms(4, 4)->size() == 2);
+  auto prepared = native::InstantiateAccumulation(
+      {fixture.words.data(), fixture.words.size()}, {&fixture.record, 1}, 1);
+  assert(prepared.has_value());
+  fixture.state = std::move(*prepared);
+  Tensor0StrideSetWorkerLimit(1);
+  const auto programs = fixture.state->AccumulationPrograms(4, 4);
+  assert(programs->size() > 2);
+  for (uint64_t limit : {1, 4, 1}) {
+    Tensor0StrideSetWorkerLimit(limit);
+    bool ready = false;
+    testing::ObserveCompletion(fixture.invoke(), ready);
+    if (limit == 4) {
+      assert(!ready && fixture.pool.tasks.size() == 4);
+      fixture.pool.run_parallel();
+    }
+    assert(ready && programs == fixture.state->AccumulationPrograms(4, 4));
+    for (int64_t i = 0; i < size; ++i) {
+      const float expected = i < 4 ? fixture.source[i] : 2 * fixture.source[size - 1 - (i - 4)];
+      assert(fixture.output[i] == expected);
+    }
+  }
+}
+
+void CheckSkewedDisjointRanges() {
+  // Counting programs would assign 31 of 32 large slices to the last worker.
+  constexpr int64_t width = 1 << 20, small = 96, size = width + small;
+  AccumulationFixture fixture(size, 1);
+  fixture.words = {1, size, size, small + 1,
+      1, 0, 0, 1, 1, 1,
+      1, 0, small, width, 1, 1};
+  for (int64_t offset = 1; offset < small; ++offset) {
+    fixture.words.insert(fixture.words.end(), {1, 0, offset, 1, 1, 1});
+  }
+  auto prepared = native::InstantiateAccumulation(
+      {fixture.words.data(), fixture.words.size()}, {&fixture.record, 1}, 1);
+  assert(prepared.has_value());
+  fixture.state = std::move(*prepared);
+  const auto programs = fixture.state->AccumulationPrograms(4, 4);
+  const auto snapshot = *programs;
+  for (uint64_t workers : {3, 4}) {
+    Tensor0StrideSetWorkerLimit(workers);
+    // Count only writes by this invocation, not results left by the previous one.
+    std::fill(fixture.output.begin(), fixture.output.end(), 99);
+    bool ready = false;
+    testing::ObserveCompletion(fixture.invoke(), ready);
+    assert(!ready && fixture.pool.tasks.size() == workers);
+    while (!fixture.pool.tasks.empty()) {
+      fixture.pool.run_one();
+      if (workers == 4) {
+        const auto completed = 4 - static_cast<int64_t>(fixture.pool.tasks.size());
+        assert(std::count(fixture.output.begin() + small, fixture.output.end(), 6.f) == completed * width / 4);
+        assert(std::count(fixture.output.begin() + small, fixture.output.end(), 99.f) == (4 - completed) * width / 4);
+      }
+    }
+    assert(ready && std::count(fixture.output.begin(), fixture.output.end(), 3.f) == small);
+    assert(std::count(fixture.output.begin() + small, fixture.output.end(), 6.f) == width);
+    CheckProgramsUnchanged(*programs, snapshot);
   }
 }
 
@@ -220,7 +334,10 @@ void CheckDisjointOutputs() {
 }
 
 int main() {
+  CheckFullDisjointWrites();
   CheckDisjointOutputs();
+  CheckDominantDisjointRecord();
+  CheckSkewedDisjointRanges();
   CheckDisjointBranches();
   Tensor0StrideSetWorkerLimit(1);
   {

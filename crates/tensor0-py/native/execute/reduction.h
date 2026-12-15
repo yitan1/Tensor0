@@ -35,8 +35,27 @@ void ExecuteReductionBatch(
   }
 }
 
-// Producer-proven injective, cross-record disjoint output maps. Only task
-// scheduling differs from accumulation; coefficients and writeback are unchanged.
+// A unique destination receives exactly one contribution. Keep the promoted
+// addition to positive zero (including signed-zero semantics), not a raw copy.
+template <typename Accumulator, typename SourceOp>
+void WriteDisjointBlock(const layout::Record& block,
+                        const scalar::Value<typename SourceOp::InputDtype>* source,
+                        scalar::Value<Accumulator>* result, const SourceOp& op) {
+  using Mapped = typename SourceOp::OutputDtype;
+  using Sum = scalar::Promote<Accumulator, Mapped>;
+  const int64_t src = block.shape.empty() ? 0 : block.source_strides[0];
+  const int64_t dst = block.shape.empty() ? 0 : block.destination_strides[0];
+  kernels::ForEachAffineRow<2>(block, {block.source_offset, block.destination_offset},
+      {&block.source_strides, &block.destination_strides}, [&](const auto& offsets, uint64_t count) {
+        for (uint64_t i = 0; i < count; ++i) {
+          const auto value = op(source[offsets[0] + static_cast<int64_t>(i) * src]);
+          const auto sum = scalar::Add<Accumulator, Mapped>({}, value);
+          result[offsets[1] + static_cast<int64_t>(i) * dst] = scalar::Convert<Accumulator, Sum>(sum);
+        }
+      });
+}
+
+// Producer-proven injective, cross-record disjoint output maps.
 template <typename Source, typename Accumulator, typename BindSource>
 ffi::Future ExecuteDisjointReduction(
     ffi::ThreadPool thread_pool,
@@ -44,51 +63,58 @@ ffi::Future ExecuteDisjointReduction(
     uint64_t work, const scalar::Value<Source>* source, scalar::Value<Accumulator>* result,
     uint64_t source_size, uint64_t output_size, uint64_t batch_count, BindSource bind_source) {
   if (batch_count == 0 || output_size == 0) return CompletedFuture();
-  if (batch_count != 1) {
-    // Keep the existing independent-batch schedule and initialize each batch once.
+  const bool full = work == output_size;
+  auto initialize = [=](uint64_t batch) {
+    if (!full) std::fill_n(result + batch * output_size, output_size, scalar::Value<Accumulator>{});
+  };
+  auto execute = [=, bind_source = std::move(bind_source)](
+      uint64_t batch, const layout::Record& record, const layout::GeneratedRecordProgram* program) {
+    auto* output = result + batch * output_size;
+    bool written = false;
+    bind_source(record.semantic_index, batch, [&](const auto& op) {
+      written = true;
+      const auto* input = source + batch * source_size;
+      auto write = [&](const layout::Record& block) {
+        WriteDisjointBlock<Accumulator>(block, input, output, op);
+      };
+      if (program) ExecuteReductionBlocks(*program, write);
+      else write(record);
+    });
+    // A zero coefficient skips the source, but still owns its destinations.
+    if (full && !written) kernels::ExecuteFillRecord<Accumulator>(record, output, {});
+  };
+  const auto workers = std::min(AvailableWorkerCount(thread_pool),
+      std::max<uint64_t>(1, work / (UINT64_C(1) << 15)));
+  if (batch_count != 1 || workers == 1 || programs->empty()) {
     return ExecuteBatchTasks(thread_pool, batch_count, std::max(source_size, output_size),
-        [=, bind_source = std::move(bind_source)](uint64_t begin, uint64_t count) {
+        [programs, initialize, execute = std::move(execute)](uint64_t begin, uint64_t count) {
           for (uint64_t batch = begin; batch < begin + count; ++batch) {
-            ExecuteReductionBatch<Source, Accumulator>(
-                *programs, source == nullptr ? nullptr : source + batch * source_size,
-                result + batch * output_size, output_size,
-                [&](std::size_t record, auto apply) { bind_source(record, batch, apply); });
+            initialize(batch);
+            for (const auto& program : *programs) execute(batch, program.record, &program);
           }
         });
   }
-  const auto workers = std::min(AvailableWorkerCount(thread_pool),
-      std::max<uint64_t>(1, work / (UINT64_C(1) << 15)));
-  if (workers == 1 || programs->empty()) {
-    ExecuteReductionBatch<Source, Accumulator>(*programs, source, result, output_size,
-        [&](std::size_t record, auto apply) { bind_source(record, 0, apply); });
-    return CompletedFuture();
-  }
   if (programs->size() == 1) {
-    // A single large injective map can use the existing bounded subdomain
-    // splitter. No global output geometry or cross-record copies are needed.
-    const auto& prepared = *programs;
-    return ExecuteMapTasks(thread_pool, prepared,
-        [=] { std::fill_n(result, output_size, scalar::Value<Accumulator>{}); },
-        [=, bind_source = std::move(bind_source)](const layout::Record& block) {
-          bind_source(block.semantic_index, 0, [&](const auto& source_op) {
-            kernels::ExecuteReductionRecord<Accumulator>(block, source, result, source_op);
-          });
-        });
+    return ExecuteMapTasks(thread_pool, *programs, [=] { initialize(0); },
+        [execute = std::move(execute)](const layout::Record& block) { execute(0, block, nullptr); });
   }
-  std::fill_n(result, output_size, scalar::Value<Accumulator>{});
+  initialize(0);
   const auto count = programs->size();
-  // ExecuteTasks creates at most `workers` tasks; each owns a contiguous range
-  // of shared immutable programs, not a deep copy or one task per record.
-  return ExecuteTasks(thread_pool, count, workers,
-      [programs = std::move(programs), source, result, bind_source = std::move(bind_source)]
-      (uint64_t begin, uint64_t count) {
-        for (uint64_t index = begin; index < begin + count; ++index) {
+  // Assign whole programs to the element range containing their midpoint.
+  // Unsplit layouts and one-program-per-worker schedules need no searches.
+  const bool weighted = count > workers && programs->back().work_midpoint != 0;
+  return ExecuteTasks(thread_pool, weighted ? work : count, workers,
+      [programs = std::move(programs), weighted, execute = std::move(execute)]
+      (uint64_t begin, uint64_t length) {
+        const auto boundary = [&](uint64_t position) -> uint64_t {
+          if (!weighted) return position;
+          return std::ranges::lower_bound(*programs, position, {},
+              &layout::GeneratedRecordProgram::work_midpoint) - programs->begin();
+        };
+        const auto end = boundary(begin + length);
+        for (uint64_t index = boundary(begin); index < end; ++index) {
           const auto& program = (*programs)[index];
-          bind_source(program.record.semantic_index, 0, [&](const auto& source_op) {
-            layout::ForEachGeneratedBlock(program, [&](const auto& block) {
-              kernels::ExecuteReductionRecord<Accumulator>(block, source, result, source_op);
-            });
-          });
+          execute(0, program.record, &program);
         }
       });
 }

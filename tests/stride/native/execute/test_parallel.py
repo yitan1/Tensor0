@@ -19,7 +19,7 @@ from tensor0._stride import (
     scale,
     set_num_threads,
 )
-from tensor0._stride._ffi._calls import execute_copy, execute_dot
+from tensor0._stride._ffi._calls import execute_copy, execute_dot, execute_update
 from tensor0._stride._ffi._descriptor import encode_layout
 from tensor0._stride._ffi._registration import operation_target
 from tensor0._stride._jax import accumulation_p, update_p
@@ -336,6 +336,41 @@ def test_single_batch_copy_and_update(source_dtype, result_dtype, alias):
         np.testing.assert_array_equal(operation(source, base, jnp.float32(alpha), jnp.int32(beta)), expected)
     np.testing.assert_array_equal(source, original)
     np.testing.assert_array_equal(base, np.full(base.shape, 3))
+
+
+@pytest.mark.skipif(not native_available(), reason='native CPU stride is unavailable')
+@pytest.mark.parametrize('tail', [32766, 32767, 32768, 32769])
+def test_mixed_map_worker_boundaries(tail):
+    # Cross the parallel threshold with a blocked transpose, a scalar and a
+    # reversed run. Leave holes so Copy and Update must initialize differently.
+    rows, columns = 128, 256
+    tile = rows * columns
+    size = tile + tail + 3
+    records = (
+        AffineRecord((tail,), (-1,), tile + tail, (1,), tile + 2),
+        AffineRecord((rows, columns), (1, rows), 0, (columns, 1), 1),
+        AffineRecord((), (), tile, (), tile + 1),
+    )
+    layout = encode_layout(records, source_size=size, output_size=size)
+
+    @jax.jit
+    def run(x, base):
+        return (execute_copy(x, layout=layout, output_size=size),
+                execute_update(x, base, jnp.float32(2), jnp.float32(-1), layout=layout))
+
+    x = np.arange(size, dtype=np.float32)
+    base = x + 5
+    copied = np.zeros_like(x)
+    copied[1:tile + 1] = x[:tile].reshape(columns, rows).T.ravel()
+    copied[tile + 1] = x[tile]
+    copied[tile + 2:-1] = x[tile + tail:tile:-1]
+    updated = base.copy()
+    updated[1:-1] = 2 * copied[1:-1] - base[1:-1]
+    for limit in (1, 4):
+        with thread_limit(limit):
+            actual_copy, actual_update = run(x, base)
+            np.testing.assert_array_equal(actual_copy, copied)
+            np.testing.assert_array_equal(actual_update, updated)
 
 
 @pytest.mark.usefixtures("worker_limit")

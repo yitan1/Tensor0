@@ -191,7 +191,8 @@ ffi::Future ExecuteUpdateProgram(
     const scalar::Value<Result>* base, scalar::Value<Result>* result,
     uint64_t source_size, uint64_t output_size, uint64_t batch_count,
     UpdateCoefficientReader alpha, UpdateCoefficientReader beta,
-    const SourceMap& source_map, const BaseMap& base_map, const MapProgramEntry& entry) {
+    const SourceMap& source_map, const BaseMap& base_map, const MapProgramEntry& entry,
+    const SharedMapRecords& owner) {
   static_assert(std::is_same_v<typename BaseMap::InputDtype, Result>);
   try {
     auto state = MakeProgramState<UpdateProgram<Result, SourceMap, BaseMap>>(
@@ -203,7 +204,7 @@ ffi::Future ExecuteUpdateProgram(
     }
     return ExecuteOwnedMapProgram(thread_pool, records, sizeof(*source), sizeof(*result),
         output_size, batch_count,
-        {std::move(state), &entry});
+        {std::move(state), &entry}, owner);
   } catch (const std::exception& error) {
     return CompletedFuture(ffi::Error::Internal(std::string("tensor0-native: ") + error.what()));
   } catch (...) {
@@ -218,10 +219,10 @@ ffi::Future ExecuteBoundUpdate(
     const scalar::Value<Result>* base, scalar::Value<Result>* result,
     uint64_t source_size, uint64_t output_size, uint64_t batch_count,
     UpdateCoefficientReader alpha, UpdateCoefficientReader beta,
-    const SourceMap& source_map, const BaseMap& base_map) {
+    const SourceMap& source_map, const BaseMap& base_map, const SharedMapRecords& owner = {}) {
   return ExecuteUpdateProgram<Result>(thread_pool, records, source, base, result,
       source_size, output_size, batch_count, alpha, beta, source_map, base_map,
-      UpdateProgramEntry<Result, Alpha, Beta, SourceMap, BaseMap>());
+      UpdateProgramEntry<Result, Alpha, Beta, SourceMap, BaseMap>(), owner);
 }
 
 // Typed callers select independent readers; only bound types reach the executor.

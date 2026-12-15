@@ -245,7 +245,19 @@ fn main() {
         println!("cargo:rustc-link-arg={}", object.display());
     }
 
-    let cpp_runtime = if target_os == "macos" { "c++" } else { "stdc++" };
-    println!("cargo:rustc-link-lib=dylib={cpp_runtime}");
+    if target_os == "linux" {
+        // rustc places link-lib before link-arg objects, so --as-needed can drop libstdc++.
+        // Resolve compiler builtins with CXX, which may be newer than Rust's linker driver.
+        let builtins = Command::new(&selected_compiler)
+            .arg("-print-libgcc-file-name")
+            .output()
+            .expect("failed to query the C++ compiler runtime");
+        let runtime = std::str::from_utf8(&builtins.stdout).expect("invalid compiler runtime path").trim();
+        assert!(builtins.status.success() && !runtime.is_empty(), "C++ compiler runtime not found");
+        println!("cargo:rustc-link-arg=-lstdc++");
+        println!("cargo:rustc-link-arg={runtime}");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=c++");
+    }
     println!("cargo:rustc-cfg=tensor0_stride_ffi");
 }

@@ -80,7 +80,7 @@ ffi::Future InvokeUpdate(const UpdateInvocation& request) {
       static_cast<scalar::Value<Result>*>(request.result),
       request.source_size, request.output_size, request.batch_count,
       request.alpha, request.beta,
-      expression::Identity<Source>{}, expression::Identity<Result>{});
+      expression::Identity<Source>{}, expression::Identity<Result>{}, request.prepared->record_storage);
 }
 
 template <ffi::DataType Dtype>

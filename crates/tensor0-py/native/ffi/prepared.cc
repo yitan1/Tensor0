@@ -1,6 +1,7 @@
 #include "prepared.h"
 
 #include "errors.h"
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -22,9 +23,10 @@ uint64_t DisjointWork(const std::vector<layout::Record>& records, bool outputs_d
 }
 }
 
-PreparedState::PreparedState(descriptor::DecodedLayout value, bool outputs_disjoint)
-    : records(std::move(value.records)), source_size(value.source_size), output_size(value.output_size),
-      outputs_disjoint(outputs_disjoint), disjoint_work(DisjointWork(records, outputs_disjoint)) {
+PreparedState::PreparedState(descriptor::DecodedLayout value, Kind kind)
+    : record_storage(std::make_shared<const MapRecordStorage>(std::move(value.records), kind == Kind::Map)),
+      records(record_storage->records), source_size(value.source_size), output_size(value.output_size),
+      outputs_disjoint(kind == Kind::DisjointAccumulation), disjoint_work(DisjointWork(records, outputs_disjoint)) {
   prepared_created_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -39,7 +41,7 @@ ffi::ErrorOr<std::unique_ptr<PreparedState>> InstantiatePrepared(ffi::Span<const
   std::unique_ptr<PreparedState> state;
   const auto error = ContainErrors([&] {
     auto layout = descriptor::PrepareLayout(words.begin(), words.size());
-    state = std::make_unique<PreparedState>(std::move(layout));
+    state = std::make_unique<PreparedState>(std::move(layout), PreparedState::Kind::Map);
   });
   if (error.failure()) return ffi::Unexpected(error);
   return state;
@@ -81,8 +83,12 @@ ffi::ErrorOr<std::unique_ptr<PreparedState>> InstantiateAccumulation(
     if (outputs_disjoint != 0 && outputs_disjoint != 1) {
       throw std::invalid_argument("outputs_disjoint must be zero or one");
     }
-    auto layout = descriptor::PrepareAccumulationLayout(words.begin(), words.size());
-    state = std::make_unique<PreparedState>(std::move(layout), outputs_disjoint != 0);
+    // A disjoint map may be sliced across workers, so it must also be
+    // injective within each record. Only generic sums allow zero-stride fibers.
+    auto layout = outputs_disjoint ? descriptor::PrepareLayout(words.begin(), words.size())
+                                   : descriptor::PrepareAccumulationLayout(words.begin(), words.size());
+    state = std::make_unique<PreparedState>(std::move(layout),
+        outputs_disjoint ? PreparedState::Kind::DisjointAccumulation : PreparedState::Kind::Generic);
   });
   if (error.failure()) return ffi::Unexpected(error);
   return state;
@@ -95,8 +101,33 @@ std::shared_ptr<const std::vector<layout::GeneratedRecordProgram>> PreparedState
   if (auto found = accumulation_programs.find(key); found != accumulation_programs.end()) {
     return found->second;
   }
-  auto programs = std::make_shared<const std::vector<layout::GeneratedRecordProgram>>(
-      layout::PrepareGeneratedRecords(records, source_item_size, result_item_size, false));
+  auto prepared = layout::PrepareGeneratedRecords(records, source_item_size, result_item_size, false);
+  // Split only a dominant disjoint record. Bound cached metadata independently
+  // of the runtime worker limit; each slice retains its coefficient index.
+  constexpr uint64_t kMinimumPieceElements = UINT64_C(1) << 15;
+  constexpr uint64_t kMaxCachedPieces = 32;
+  if (prepared.size() > 1 && disjoint_work >= 2 * kMinimumPieceElements) {
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+      const auto size = layout::ElementCount(prepared[i].record);
+      if (size <= disjoint_work / 2) continue;
+      const auto budget = std::min(kMaxCachedPieces, size / kMinimumPieceElements);
+      if (budget < 2) break;
+      std::vector<layout::GeneratedRecordProgram> pieces;
+      layout::AppendGeneratedSubdomains(prepared[i], budget, &pieces);
+      if (pieces.size() == 1) break;
+      prepared[i] = std::move(pieces.front());
+      for (std::size_t j = 1; j < pieces.size(); ++j) prepared.push_back(std::move(pieces[j]));
+      // Slicing preserves the checked disjoint_work sum. Cache keys, not worker ranges.
+      uint64_t offset = 0;
+      for (auto& program : prepared) {
+        const auto elements = layout::ElementCount(program.record);
+        program.work_midpoint = offset + elements / 2;
+        offset += elements;
+      }
+      break;
+    }
+  }
+  auto programs = std::make_shared<const std::vector<layout::GeneratedRecordProgram>>(std::move(prepared));
   accumulation_programs.emplace(key, programs);
   return programs;
 }

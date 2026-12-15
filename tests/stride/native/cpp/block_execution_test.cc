@@ -67,6 +67,24 @@ void CheckBlocks(const layout::Record& record, bool require_multiple = false) {
   if (require_multiple) assert(count > 1);
 }
 
+void CheckPreparedMemoryRegion() {
+  layout::Record record{0, 31, 0, {32, 64}, {-1, 32}, {64, 1}};
+  layout::OptimizeRecordForPreparation(record);
+  assert(layout::GeneratedMemoryRegion(record, 8, 8) == layout::kBlockMemoryBytes);
+  assert(layout::GeneratedMemoryRegion(record, 4, 8) < layout::kBlockMemoryBytes);
+  assert(layout::GeneratedMemoryRegion(record, 8, 16) > layout::kBlockMemoryBytes);
+  const auto whole = layout::CompileGeneratedRecord(record, true, true, 8, 8);
+  assert(whole.blocks == record.shape);
+  assert(whole.record.source_strides == record.source_strides);
+  assert(whole.record.destination_strides == record.destination_strides);
+  const auto split = layout::CompileGeneratedRecord(record, true, true, 8, 16);
+  assert(split.blocks != record.shape);
+
+  // Planning only: a broadcast and a byte stride that saturates on multiplication.
+  const layout::Record extreme{0, 0, 0, {32, 64}, {0, INT64_MIN}, {64, 1}};
+  assert(layout::GeneratedMemoryRegion(extreme, 8, 4) == (64 + 128) * layout::kCacheLineBytes);
+}
+
 void CheckSingleAxisPrograms() {
   layout::Record scalar;
   scalar.semantic_index = 7;
@@ -105,6 +123,7 @@ void CheckSingleAxisPrograms() {
 }
 
 int main() {
+  CheckPreparedMemoryRegion();
   CheckSingleAxisPrograms();
   const auto line = layout::BuildLayout({200003}, {-2}, 400004, {3}, 1, 400005, 600010, 11);
   const auto line_program = layout::CompileGeneratedRecord(line, true, true, 4, 4);

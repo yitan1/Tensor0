@@ -53,7 +53,7 @@ ffi::Future Copy(ffi::Span<const int64_t>, const PreparedState* prepared,
                              result->typed_data(), output_bytes);
       execute = [=, result_data = result->typed_data()] {
         return ExecuteCopy<Source, Scalar>(thread_pool, prepared->records,
-            data, result_data, source_size, output_size, batch_count);
+            data, result_data, source_size, output_size, batch_count, prepared->record_storage);
       };
     });
   });

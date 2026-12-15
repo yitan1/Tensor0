@@ -90,10 +90,21 @@ struct OwnedProgram {
 
 using OwnedMapProgram = OwnedProgram<MapProgramEntry>;
 
+struct MapRecordStorage {
+  MapRecordStorage(std::vector<layout::Record> records, bool prepare_map);
+
+  std::vector<layout::Record> records;
+  bool direct = false;
+  uint64_t elements = 0;
+  std::vector<std::size_t> chunk_ends;
+};
+
+using SharedMapRecords = std::shared_ptr<const MapRecordStorage>;
+
 ffi::Future ExecuteOwnedMapProgram(
     ffi::ThreadPool thread_pool, const std::vector<layout::Record>& records,
     uint64_t source_item_size, uint64_t result_item_size, uint64_t output_size,
-    uint64_t batch_count, const OwnedMapProgram& program);
+    uint64_t batch_count, const OwnedMapProgram& program, const SharedMapRecords& owner);
 
 uint64_t ReductionWorkerCount(ffi::ThreadPool thread_pool,
                               const std::vector<layout::Record>& records);

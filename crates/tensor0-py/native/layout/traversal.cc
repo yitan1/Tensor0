@@ -42,16 +42,19 @@ bool IsCompactSameMapping(const Record& record) {
   if (record.shape.size() == 0) {
     return true;
   }
-  std::vector<std::size_t> order(record.shape.size());
   for (std::size_t axis = 0; axis < record.shape.size(); ++axis) {
     if (record.source_strides[axis] != record.destination_strides[axis] ||
         record.source_strides[axis] <= 0) {
       return false;
     }
-    order[axis] = axis;
   }
+  if (record.shape.size() == 1) {
+    return record.shape[0] <= 1 || record.source_strides[0] == 1;
+  }
+  std::vector<std::size_t> order(record.shape.size());
+  std::iota(order.begin(), order.end(), std::size_t{0});
   std::stable_sort(
-      order.begin(), order.begin() + record.shape.size(),
+      order.begin(), order.end(),
       [&](std::size_t left, std::size_t right) {
         return record.source_strides[left] < record.source_strides[right];
       });

@@ -120,8 +120,8 @@ ffi::Future Reduce(
             ValidateReductionStorage(source_size, output_size, batch_count,
                                      sizeof(*source_data), sizeof(*result_data));
             auto programs = prepared->AccumulationPrograms(sizeof(*source_data), sizeof(*result_data));
-            // Cache reuse is independent of scheduling; keep the synchronous fast path.
-            if (AvailableWorkerCount(thread_pool) == 1) {
+            // Disjoint maps handle single-worker execution without a separate prefill.
+            if (!prepared->outputs_disjoint && AvailableWorkerCount(thread_pool) == 1) {
               for (uint64_t batch = 0; batch < batch_count; ++batch) {
                 ExecuteReductionBatch<Source, Accumulator>(
                     *programs, source_data == nullptr ? nullptr : source_data + batch * source_size,

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../layout/descriptor.h"
-#include "../layout/blocking.h"
+#include "../execute/scheduling.h"
 #include "buffers.h"
 #include "xla/ffi/api/ffi.h"
 #include <atomic>
@@ -22,12 +22,14 @@ extern std::atomic<uint64_t> prepared_destroyed_count;
 
 struct PreparedState {
   static ffi::TypeId id;
-  explicit PreparedState(descriptor::DecodedLayout value, bool outputs_disjoint = false);
+  enum class Kind { Generic, Map, DisjointAccumulation };
+  explicit PreparedState(descriptor::DecodedLayout value, Kind kind = Kind::Generic);
   PreparedState(const PreparedState&) = delete;
   PreparedState& operator=(const PreparedState&) = delete;
   ~PreparedState();
 
-  const std::vector<layout::Record> records;
+  const SharedMapRecords record_storage;
+  const std::vector<layout::Record>& records;
   const uint64_t source_size;
   const uint64_t output_size;
   const bool outputs_disjoint;

@@ -1,23 +1,29 @@
 #include "blocking.h"
 
 #include "traversal.h"
-#include <numeric>
 #include <stdexcept>
 
 namespace tensor0::stride::layout {
 
-uint64_t GeneratedMemoryRegion(
-    const std::vector<uint64_t>& dims,
-    const std::vector<std::vector<uint64_t>>& byte_strides) {
-  constexpr uint64_t kCacheLineBytes = 64;
+static uint64_t ByteStride(uint64_t stride, uint64_t item_size) {
+  uint64_t bytes = 0;
+  return CheckedMultiply(stride, item_size, &bytes)
+             ? bytes
+             : std::numeric_limits<uint64_t>::max();
+}
+
+template <typename ReadStride>
+static uint64_t MemoryRegion(const std::vector<uint64_t>& dims,
+                             std::size_t operands, ReadStride byte_stride) {
   uint64_t memory_region = 0;
-  for (const auto& strides : byte_strides) {
+  for (std::size_t operand = 0; operand < operands; ++operand) {
     uint64_t contiguous_bytes = 0;
     uint64_t cache_line_blocks = 1;
     for (std::size_t axis = 0; axis < dims.size(); ++axis) {
-      if (strides[axis] < kCacheLineBytes) {
+      const auto stride = byte_stride(operand, axis);
+      if (stride < kCacheLineBytes) {
         uint64_t axis_bytes = 0;
-        if (!CheckedMultiply(dims[axis] - 1, strides[axis], &axis_bytes) ||
+        if (!CheckedMultiply(dims[axis] - 1, stride, &axis_bytes) ||
             !CheckedAdd(contiguous_bytes, axis_bytes,
                         &contiguous_bytes)) {
           return std::numeric_limits<uint64_t>::max();
@@ -40,12 +46,28 @@ uint64_t GeneratedMemoryRegion(
   return memory_region;
 }
 
+uint64_t GeneratedMemoryRegion(
+    const std::vector<uint64_t>& dims,
+    const std::vector<std::vector<uint64_t>>& byte_strides) {
+  return MemoryRegion(dims, byte_strides.size(), [&](std::size_t operand, std::size_t axis) {
+    return byte_strides[operand][axis];
+  });
+}
+
+uint64_t GeneratedMemoryRegion(const Record& record, uint64_t source_item_size,
+                               uint64_t destination_item_size) {
+  return MemoryRegion(record.shape, 2, [&](std::size_t operand, std::size_t axis) {
+    return operand == 0
+        ? ByteStride(AbsoluteStride(record.destination_strides[axis]), destination_item_size)
+        : ByteStride(AbsoluteStride(record.source_strides[axis]), source_item_size);
+  });
+}
+
 std::vector<uint64_t> ComputeGeneratedBlocks(
     const std::vector<uint64_t>& dims,
     const std::vector<uint64_t>& costs,
     const std::vector<std::vector<uint64_t>>& byte_strides,
     const std::vector<std::vector<uint64_t>>& stride_orders) {
-  constexpr uint64_t kBlockMemoryBytes = UINT64_C(1) << 15;
   if (dims.empty() ||
       GeneratedMemoryRegion(dims, byte_strides) <= kBlockMemoryBytes) {
     return dims;
@@ -142,38 +164,24 @@ GeneratedRecordProgram CompileGeneratedRecord(const Record& source,
     }
     return program;
   }
-  std::vector<int64_t> destination_strides(
-      source.destination_strides.begin(),
-      source.destination_strides.begin() + rank);
-  std::vector<int64_t> source_strides(
-      source.source_strides.begin(), source.source_strides.begin() + rank);
-  const auto destination_order = GeneratedIndexOrder(destination_strides);
-  const auto source_order = GeneratedIndexOrder(source_strides);
-  std::vector<std::size_t> axes(rank);
-  std::iota(axes.begin(), axes.end(), 0);
+  const auto destination_order = GeneratedIndexOrder(source.destination_strides);
+  const auto source_order = GeneratedIndexOrder(source.source_strides);
+  std::vector<std::size_t> axes;
   if (reorder_axes) {
     axes = ComputeLocalityOrder(source, destination_order, source_order);
   }
 
-  std::vector<uint64_t> dims(rank);
   std::vector<uint64_t> costs(rank);
   std::vector<std::vector<uint64_t>> byte_strides(2,
                                                    std::vector<uint64_t>(rank));
   std::vector<std::vector<uint64_t>> stride_orders(2,
                                                    std::vector<uint64_t>(rank));
-  const auto byte_stride = [](uint64_t stride, uint64_t item_size) {
-    uint64_t bytes = 0;
-    return CheckedMultiply(stride, item_size, &bytes)
-               ? bytes
-               : std::numeric_limits<uint64_t>::max();
-  };
   for (std::size_t position = 0; position < rank; ++position) {
-    const std::size_t axis = axes[position];
+    const std::size_t axis = reorder_axes ? axes[position] : position;
     program.record.shape[position] = source.shape[axis];
     program.record.source_strides[position] = source.source_strides[axis];
     program.record.destination_strides[position] =
         source.destination_strides[axis];
-    dims[position] = source.shape[axis];
     const uint64_t source_stride = AbsoluteStride(source.source_strides[axis]);
     const uint64_t destination_stride =
         AbsoluteStride(source.destination_strides[axis]);
@@ -186,16 +194,16 @@ GeneratedRecordProgram CompileGeneratedRecord(const Record& source,
                                  std::numeric_limits<uint64_t>::max() / 2) *
                   2;
     byte_strides[0][position] =
-        byte_stride(destination_stride, destination_item_size);
+        ByteStride(destination_stride, destination_item_size);
     byte_strides[1][position] =
-        byte_stride(source_stride, source_item_size);
+        ByteStride(source_stride, source_item_size);
     stride_orders[0][position] = destination_order[axis];
     stride_orders[1][position] = source_order[axis];
   }
   program.blocks =
       blocking
-          ? ComputeGeneratedBlocks(dims, costs, byte_strides, stride_orders)
-          : dims;
+          ? ComputeGeneratedBlocks(program.record.shape, costs, byte_strides, stride_orders)
+          : program.record.shape;
   program.split_costs = std::move(costs);
   return program;
 }

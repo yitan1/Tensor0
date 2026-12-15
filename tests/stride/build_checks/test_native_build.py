@@ -84,6 +84,12 @@ def mock_build(tmp_path, executable, cuda):
 if sys.argv[1:] == ["--version"]:
     print(os.environ.get("MOCK_VERSION", "compiler 1"))
     sys.exit(0)
+if sys.argv[1:] == ["-print-libgcc-file-name"]:
+    if os.environ.get("MOCK_REAL_COMPILER"):
+        compiler = os.environ["MOCK_REAL_COMPILER"]
+        os.execl(compiler, compiler, *sys.argv[1:])
+    print("/mock/libgcc.a")
+    sys.exit(0)
 with open(os.environ["MOCK_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("object")
@@ -195,7 +201,7 @@ def test_backend_invalidation_and_failed_compile(build):
     result, commands = run()
     assert result.returncode == 0
     assert commands == []
-    assert result.stdout.count("cargo:rustc-link-arg=") == run.unit_count
+    assert len(re.findall(r"^cargo:rustc-link-arg=.*\.o$", result.stdout, re.MULTILINE)) == run.unit_count
     for operation in ("copy", "update_a", "update_b", "reduction_a", "reduction_b", "dot_a", "dot_b"):
         source = manifest / "native/ffi" / f"{operation}.cc"
         source.write_text(source.read_text() + " changed")
@@ -435,11 +441,18 @@ def test_real_cargo_jobserver_and_noop(build):
         '[workspace]\n[package]\nname = "native-cargo-test"\nversion = "0.0.0"\nedition = "2021"\n'
         'build = ' + json.dumps(str(package / "build.rs")) + '\n'
         '[build-dependencies]\njobserver = ' + json.dumps(dependency) + '\n'
-        '[lib]\npath = "lib.rs"\n'
+        '[lib]\npath = "lib.rs"\ncrate-type = ["cdylib"]\n'
     )
-    (manifest / "lib.rs").write_text("pub fn value() -> u32 { 42 }\n")
+    (manifest / "lib.rs").write_text(
+        'extern "C" { fn native_value() -> i32; }\n'
+        '#[no_mangle] pub extern "C" fn value() -> i32 { unsafe { native_value() } }\n'
+    )
     for index, source in enumerate(sorted((manifest / "native").rglob("*.cc"))):
         source.write_text(f'int native_unit_{index}() {{ return {index}; }}\n')
+    (manifest / "native/ffi/copy.cc").write_text(
+        '#include <string>\n'
+        'extern "C" int native_value() { return std::string(42, \'x\').size(); }\n'
+    )
     state = manifest.parent / "cargo-concurrency.json"
     env = dict(os.environ, CXX=str(manifest.parents[1] / "compiler"),
                MOCK_REAL_COMPILER=compiler, MOCK_LOG=str(manifest.parent / "cargo-commands.jsonl"),
@@ -449,6 +462,11 @@ def test_real_cargo_jobserver_and_noop(build):
                "--manifest-path", str(manifest / "Cargo.toml")]
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stderr
+    # Load in a fresh process so an already-loaded libstdc++ cannot mask a missing dependency.
+    library = manifest / "target/debug/libnative_cargo_test.so"
+    subprocess.run([sys.executable, "-I", "-S", "-c",
+                    "import ctypes, sys; assert ctypes.CDLL(sys.argv[1]).value() == 42", str(library)],
+                   check=True, timeout=10)
     assert "with up to 3 workers" in result.stderr
     assert json.loads(state.read_text()) == [0, 3]
     objects = list((manifest / "target").rglob("native_*.o"))
@@ -730,16 +748,18 @@ def test_companion_cache_tracks_compiler_environment(cuda_build, name):
     assert run(**options, **{name: "changed"})[1] == []
 
 
-@pytest.mark.parametrize("target,runtime", [("linux", "stdc++"), ("macos", "c++")])
-def test_cpu_target_compiler_and_runtime(build, target, runtime):
+@pytest.mark.parametrize("target", ["linux", "macos"])
+def test_cpu_target_compiler_and_runtime(build, target):
     run, _, _ = build
     result, commands = run(CARGO_CFG_TARGET_OS=target)
     assert result.returncode == 0, result.stderr
     assert len(commands) == run.unit_count
     assert all("-std=c++20" in command and "-fPIC" in command for command in commands)
-    assert f"cargo:rustc-link-lib=dylib={runtime}\n" in result.stdout
+    links = [line for line in result.stdout.splitlines() if line.startswith("cargo:rustc-link-")]
+    runtimes = (["cargo:rustc-link-arg=-lstdc++", "cargo:rustc-link-arg=/mock/libgcc.a"]
+                if target == "linux" else ["cargo:rustc-link-lib=dylib=c++"])
+    assert links[run.unit_count:] == runtimes
     assert "cargo:rustc-cfg=tensor0_stride_ffi" in result.stdout
-    assert "cargo:rustc-link-lib=dylib=" + ("stdc++" if target == "macos" else "c++") + "\n" not in result.stdout
 
 
 def test_unsupported_cpu_target_remains_disabled(build):

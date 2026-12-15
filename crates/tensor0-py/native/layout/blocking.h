@@ -10,15 +10,23 @@
 
 namespace tensor0::stride::layout {
 
+inline constexpr uint64_t kCacheLineBytes = 64;
+inline constexpr uint64_t kBlockMemoryBytes = UINT64_C(1) << 15;
+
 struct GeneratedRecordProgram {
   Record record;
   std::vector<uint64_t> blocks;
   std::vector<uint64_t> split_costs;
+  // Element-space scheduling key, populated only for split disjoint accumulations.
+  uint64_t work_midpoint = 0;
 };
 
 uint64_t GeneratedMemoryRegion(
     const std::vector<uint64_t>& dims,
     const std::vector<std::vector<uint64_t>>& byte_strides);
+
+uint64_t GeneratedMemoryRegion(const Record& record, uint64_t source_item_size,
+                               uint64_t destination_item_size);
 
 std::vector<uint64_t> ComputeGeneratedBlocks(
     const std::vector<uint64_t>& dims,

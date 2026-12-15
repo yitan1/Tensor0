@@ -277,6 +277,30 @@ void CheckWorkerLimit() {
   native::worker_limit.store(UINT64_MAX);
 }
 
+void CheckLinearMapThreshold() {
+  testing::ThreadPool pool(4);
+  for (const int64_t count : {65535, 65536}) {
+    const auto size = count + 1;
+    const std::vector<layout::Record> records{
+        layout::BuildLayout({}, {}, 0, {}, 0, size, size, 0),
+        layout::BuildLayout({static_cast<uint64_t>(count - 1)}, {-1}, count - 1, {1}, 2, size, size, 1)};
+    std::vector<float> source(size), result(size, -1);
+    std::iota(source.begin(), source.end(), 1.0f);
+    Complete(pool, native::ExecuteCopy<scalar::F32, scalar::F32>(
+        pool.get(), records, source.data(), result.data(), size, size, 1), count == 65536);
+    assert(result[0] == 1 && result[1] == 0);
+    for (int64_t i = 2; i < size; ++i) assert(result[i] == source[size - i]);
+    const float alpha = 2, beta = 3;
+    std::fill(result.begin(), result.end(), 1.0f);
+    Complete(pool, native::ExecuteUpdate<scalar::F32, scalar::F32, scalar::F32>(
+        pool.get(), records, source.data(), result.data(), result.data(), size, size, 1,
+        &alpha, 1, &beta, 1, expression::Identity<scalar::F32>{},
+        expression::Identity<scalar::F32>{}), count == 65536);
+    assert(result[0] == 5 && result[1] == 1);
+    for (int64_t i = 2; i < size; ++i) assert(result[i] == 2 * source[size - i] + 3);
+  }
+}
+
 void CheckSingleWorkerFailures() {
   testing::ThreadPool pool(1);
   const auto record = layout::BuildLayout({2}, {1}, 0, {1}, 0, 2, 2, 0);
@@ -343,7 +367,58 @@ void CheckPreparedLifetimeAndFailure() {
       &alpha, 1, &beta, 1, expression::Identity<scalar::F32>{}, expression::Identity<scalar::F32>{}), false);
 }
 
+void CheckSharedMapRecords() {
+  // Direct and streamed tiles retain the records until the last task finishes.
+  // A tile larger than one worker domain needs independently owned subdomains.
+  for (int64_t rows : {16, 17, 2048, 2049}) {
+    constexpr int64_t columns = 16;
+    const int64_t tiles = rows >= 2048 ? 2 : 256;
+    const int64_t tile = rows * columns, size = tile * tiles;
+    native::descriptor::DecodedLayout decoded;
+    decoded.source_size = decoded.output_size = size;
+    for (int64_t i = 0; i < tiles; ++i) {
+      decoded.records.push_back({static_cast<size_t>(i), i * tile, i * tile,
+          {columns, static_cast<uint64_t>(rows)}, {rows, 1}, {1, columns}});
+    }
+    auto state = std::make_unique<native::PreparedState>(std::move(decoded), native::PreparedState::Kind::Map);
+    std::weak_ptr lifetime = state->record_storage;
+    assert(state->record_storage->direct == (rows == 16));
+    const auto& ends = state->record_storage->chunk_ends;
+    if (rows == 17) assert((ends == std::vector<std::size_t>{120, 256}));
+    else if (rows == 2048) assert((ends == std::vector<std::size_t>{1, 2}));
+    else assert(ends.empty());
+    testing::ThreadPool pool(4);
+    std::vector<float> source(size), result(size, -1);
+    std::iota(source.begin(), source.end(), 1.0f);
+    auto copy = [&](testing::ThreadPool& workers, std::vector<float>& output) {
+      return native::ExecuteCopy<scalar::F32, scalar::F32>(workers.get(), state->records,
+          source.data(), output.data(), size, size, 1, state->record_storage);
+    };
+    std::vector<float> serial(size), other(size);
+    native::worker_limit.store(1);
+    Complete(pool, copy(pool, serial), false);
+    testing::ThreadPool second(4);
+    native::worker_limit.store(2);
+    auto pending = copy(second, other);
+    native::worker_limit.store(UINT64_MAX);
+    auto future = copy(pool, result);
+    state.reset();
+    assert(lifetime.expired() == (tile > 32768));
+    assert(result == std::vector<float>(size, 0));
+    Complete(pool, std::move(future), true);
+    assert(lifetime.expired() == (tile > 32768));
+    Complete(second, std::move(pending), true);
+    assert(lifetime.expired());
+    assert(result == serial && result == other);
+    for (int64_t i = 0; i < size; ++i) {
+      assert(result[i] == source[i / tile * tile + (i % columns) * rows + i % tile / columns]);
+    }
+  }
+}
+
 int main() {
+  CheckSharedMapRecords();
+  CheckLinearMapThreshold();
   CheckSingleWorkerFailures();
   CheckMixedCoefficientBatches();
   CheckPreparedLifetimeAndFailure();

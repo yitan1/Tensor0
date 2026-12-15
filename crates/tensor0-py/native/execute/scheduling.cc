@@ -108,6 +108,8 @@ ffi::Future ExecuteBatchTasks(
                       std::max<uint64_t>(1, elements / kMinimumWorkerElements), std::move(execute));
 }
 
+static constexpr uint64_t kMapWorkerElements = UINT64_C(1) << 15;
+
 ffi::Future ExecuteMapTasks(
     ffi::ThreadPool thread_pool, const std::vector<layout::GeneratedRecordProgram>& prepared,
     std::function<void()> initialize,
@@ -121,16 +123,13 @@ ffi::Future ExecuteMapTasks(
     }
     const auto workers = std::min(
         AvailableWorkerCount(thread_pool),
-        std::max<uint64_t>(1, elements / (UINT64_C(1) << 15)));
+        std::max<uint64_t>(1, elements / kMapWorkerElements));
     if (workers == 1) {
-      // ExecuteTasks is synchronous with one worker; prepared remains alive.
       initialize();
-      return ExecuteTasks(thread_pool, prepared.size(), workers,
-          [&prepared, execute = std::move(execute)](uint64_t begin, uint64_t count) {
-            for (uint64_t index = begin; index < begin + count; ++index) {
-              layout::ForEachGeneratedBlock(prepared[index], execute);
-            }
-          });
+      for (const auto& program : prepared) {
+        layout::ForEachGeneratedBlock(program, std::cref(execute));
+      }
+      return CompletedFuture();
     }
     std::vector<layout::GeneratedRecordProgram> programs;
     for (const auto& program : prepared) {
@@ -152,12 +151,115 @@ ffi::Future ExecuteMapTasks(
   }
 }
 
+// A prepared map is already locality ordered. Each element contributes at
+// most one cache line per operand, so small domains cannot require blocking.
+static constexpr auto kMaxUnblockedMapElements = layout::kBlockMemoryBytes / (2 * layout::kCacheLineBytes);
+
+static bool DirectMapWork(const std::vector<layout::Record>& records, bool shared,
+                          uint64_t* elements) {
+  constexpr auto kSerialLimit = 2 * kMapWorkerElements;
+  uint64_t limit = shared ? std::numeric_limits<uint64_t>::max() : kSerialLimit;
+  uint64_t total = 0;
+  for (const auto& record : records) {
+    uint64_t count = record.shape.empty() ? 1 : record.shape[0];
+    if (record.shape.size() > 1) {
+      if (!shared) return false;
+      count = layout::ElementCount(record);
+      if (count > kMaxUnblockedMapElements) return false;
+    }
+    // Large records may need splitting if the whole map runs in parallel.
+    if (count > kMapWorkerElements) limit = kSerialLimit;
+    if (count == 0 || count >= limit || total >= limit - count) return false;
+    total += count;
+  }
+  *elements = total;
+  return true;
+}
+
+// Keep whole records together and carry excess work into the next chunk.
+// A record requiring subdomain splitting still needs the full scheduler.
+static std::vector<std::size_t> MapChunkEnds(const std::vector<layout::Record>& records) {
+  std::vector<std::size_t> ends;
+  uint64_t work = 0;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const auto count = layout::ElementCount(records[i]);
+    if (count == 0 || count > kMapWorkerElements) return {};
+    work += count;
+    if (work >= kMapWorkerElements) {
+      work -= kMapWorkerElements;
+      // Cut on the nearer side of the crossing record, not always after it.
+      ends.push_back(work > count / 2 ? i : i + 1);
+    }
+  }
+  // A partial tail does not justify another worker.
+  if (ends.empty()) return {records.size()};
+  ends.back() = records.size();
+  return ends;
+}
+
+MapRecordStorage::MapRecordStorage(std::vector<layout::Record> input, bool prepare_map)
+    : records(std::move(input)) {
+  if (!prepare_map) return;
+  direct = DirectMapWork(records, true, &elements);
+  if (!direct && records.size() > 1) chunk_ends = MapChunkEnds(records);
+}
+
 ffi::Future ExecuteOwnedMapProgram(
     ffi::ThreadPool thread_pool, const std::vector<layout::Record>& records,
     uint64_t source_item_size, uint64_t result_item_size, uint64_t output_size,
-    uint64_t batch_count, const OwnedMapProgram& program) {
+    uint64_t batch_count, const OwnedMapProgram& program, const SharedMapRecords& owner) {
+  const bool single = batch_count == 1 && output_size != 0;
+  const bool shared = owner && &owner->records == &records;
+  uint64_t elements = shared ? owner->elements : 0;
+  if (shared ? owner->direct : single && DirectMapWork(records, false, &elements)) {
+    if (!single) {
+      return ExecuteBatchTasks(thread_pool, batch_count, output_size,
+          [program, owner](uint64_t begin, uint64_t count) {
+            for (uint64_t batch = begin; batch < begin + count; ++batch) {
+              const auto execute = program.entry->bind_record(program.state.get(), batch);
+              program.entry->initialize(program.state.get(), batch);
+              for (const auto& record : owner->records) execute(record);
+            }
+          });
+    }
+    const auto execute = program.entry->bind_record(program.state.get(), 0);
+    program.entry->initialize(program.state.get(), 0);
+    if (elements >= 2 * kMapWorkerElements) {
+      return ExecuteTasks(thread_pool, records.size(), elements / kMapWorkerElements,
+          [owner, execute](uint64_t begin, uint64_t count) {
+            for (uint64_t i = begin; i < begin + count; ++i) execute(owner->records[i]);
+          });
+    }
+    for (const auto& record : records) execute(record);
+    return CompletedFuture();
+  }
+  if (single && shared && !owner->chunk_ends.empty()) {
+    const auto chunks = owner->chunk_ends.size();
+    const auto execute = program.entry->bind_record(program.state.get(), 0);
+    program.entry->initialize(program.state.get(), 0);
+    return ExecuteTasks(thread_pool, chunks, chunks,
+        [owner, execute, source_item_size, result_item_size]
+        (uint64_t begin, uint64_t count) {
+          const auto& ends = owner->chunk_ends;
+          const auto stop = ends[begin + count - 1];
+          for (std::size_t i = begin == 0 ? 0 : ends[begin - 1]; i < stop; ++i) {
+            const auto& record = owner->records[i];
+            // Prepared axes are already locality ordered. If the whole record fits,
+            // the planner would emit a single unchanged block.
+            if (record.shape.size() <= 1 || layout::ElementCount(record) <= kMaxUnblockedMapElements ||
+                layout::GeneratedMemoryRegion(record, source_item_size, result_item_size) <=
+                    layout::kBlockMemoryBytes) {
+              execute(record);
+            } else {
+              const auto plan = layout::CompileGeneratedRecord(
+                  record, true, true, source_item_size, result_item_size);
+              layout::ForEachGeneratedBlock(plan, std::cref(execute));
+            }
+          }
+        });
+  }
   auto prepared = layout::PrepareGeneratedRecords(records, source_item_size, result_item_size);
-  if (batch_count == 1 && output_size != 0) {
+  if (single) {
     auto execute = program.entry->bind_record(program.state.get(), 0);
     return ExecuteMapTasks(thread_pool, prepared,
         [&program] { program.entry->initialize(program.state.get(), 0); }, std::move(execute));
