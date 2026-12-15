@@ -914,6 +914,18 @@ def test_broadcast_pullback_accumulates_all_repeated_reads(dtype, operation):
 
 
 @pytest.mark.skipif(not native_available(), reason="native CPU stride unavailable")
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32])
+@pytest.mark.parametrize("factor", [jnp.int32, jnp.float16])
+def test_update_pullback_widens_before_repeated_products(dtype, factor):
+    base = StridedView.from_dense(jnp.zeros(3, dtype=jnp.float16), (3,))
+    source = jnp.ones(1, dtype=dtype)
+    run = lambda x: add(base, StridedView(x, (3,), (0,), 0), beta=factor(2)).data
+    gradient, = jax.vjp(run, source)[1](jnp.array([40000, -40000, 1], jnp.float16))
+    assert gradient.dtype == source.dtype
+    np.testing.assert_array_equal(gradient, [2])
+
+
+@pytest.mark.skipif(not native_available(), reason="native CPU stride unavailable")
 def test_low_precision_pullbacks_avoid_half_product_overflow():
     view = StridedView.from_dense(jnp.array([40000, -40000, 1], jnp.float16), (3,))
     run = lambda factor: scale(view, factor).data

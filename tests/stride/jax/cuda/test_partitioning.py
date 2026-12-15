@@ -13,6 +13,22 @@ from tensor0._stride import _jax
 F32 = np.dtype("float32")
 
 
+def test_dot_partition_preserves_cuda_and_reduces_storage_axis(monkeypatch):
+    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("batch",))
+    storage = NamedSharding(mesh, PartitionSpec("batch", None))
+    batch = NamedSharding(mesh, PartitionSpec("batch"))
+    operand = jax.ShapeDtypeStruct((2, 4), F32, sharding=storage)
+    result = jax.ShapeDtypeStruct((2,), F32, sharding=batch)
+    args = ((), False, F32, "cuda", mesh, (operand, operand), result)
+    callbacks = _jax._partitioned_dot
+    assert callbacks.partition is not None and callbacks.infer_sharding_from_operands is not None
+    _, function, output, inputs = callbacks.partition(*args)
+    assert output == callbacks.infer_sharding_from_operands(*args) == batch
+    assert inputs == (storage, storage)
+    monkeypatch.setattr(_jax, "execute_dot", lambda *a, **kw: kw["platform"])
+    assert function(np.zeros(operand.shape, F32), np.zeros(operand.shape, F32)) == "cuda"
+
+
 @pytest.mark.parametrize("operation,static", [
     ("copy", ((), 4, F32)),
     ("accumulation", ((), 4, F32, (), False)),

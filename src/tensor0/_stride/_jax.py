@@ -174,9 +174,10 @@ def _source_gradient(source, *coefficients, records, dtype, **parameters):
             for size, stride in zip(record.logical_shape, record.destination_strides, strict=True)
         ):
             accumulator = jnp.dtype(jnp.float32)
-            # Widen the small factors, not the full source buffer, before multiplying.
-            coefficients = tuple(c.astype(accumulator) if c.dtype in (jnp.float16, jnp.bfloat16)
-                                 else c for c in coefficients)
+    # A wide sum cannot recover a half-precision product that already overflowed.
+    # Promote the small factors (including integers), not the full source buffer.
+    if source.dtype in (jnp.float16, jnp.bfloat16) and accumulator in (jnp.float32, jnp.float64):
+        coefficients = tuple(c.astype(jnp.promote_types(c.dtype, accumulator)) for c in coefficients)
     result = accumulation_p.bind(source, *coefficients, records=records, dtype=accumulator, **parameters)
     return result.astype(dtype)
 
