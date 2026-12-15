@@ -100,10 +100,6 @@ impl<I: Sector> FusionTree<I> {
     pub(crate) fn innerlines_mut(&mut self) -> &mut [I] {
         &mut Arc::make_mut(&mut self.data).innerlines
     }
-
-    fn into_data(self) -> FusionTreeData<I> {
-        Arc::unwrap_or_clone(self.data)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -265,6 +261,16 @@ pub(crate) fn enumerate_fusion_trees<I: Sector>(
         ));
     }
 
+    fn allowed(n: usize) -> Result<bool> {
+        match n {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Tensor0Error::Message(
+                "layout only supports multiplicity-free fusion".to_string(),
+            )),
+        }
+    }
+
     match uncoupled.len() {
         0 => {
             if coupled == &I::unit() {
@@ -293,14 +299,8 @@ pub(crate) fn enumerate_fusion_trees<I: Sector>(
             }
         }
         2 => {
-            let n = I::n_symbol(&uncoupled[0], &uncoupled[1], coupled);
-            if n == 0 {
+            if !allowed(I::n_symbol(&uncoupled[0], &uncoupled[1], coupled))? {
                 return Ok(vec![]);
-            }
-            if n > 1 {
-                return Err(Tensor0Error::Message(
-                    "layout only supports multiplicity-free fusion".to_string(),
-                ));
             }
             Ok(vec![FusionTree::new(
                 uncoupled.to_vec(),
@@ -311,43 +311,42 @@ pub(crate) fn enumerate_fusion_trees<I: Sector>(
             )?])
         }
         _ => {
-            let last = &uncoupled[uncoupled.len() - 1];
-            let front_uncoupled = &uncoupled[..uncoupled.len() - 1];
-            let front_is_dual = &is_dual[..is_dual.len() - 1];
-            let uncoupled_vec = uncoupled.to_vec();
-            let is_dual_vec = is_dual.to_vec();
-            let mut trees = Vec::new();
-
-            for innerline in coupled.fusion_outputs(&last.dual()) {
-                let n = I::n_symbol(&innerline, last, coupled);
-                if n == 0 {
-                    continue;
+            // Search from the coupled end and construct only complete trees.
+            fn visit<I: Sector>(
+                legs: &[I],
+                target: &I,
+                path: &mut Vec<I>,
+                emit: &mut impl FnMut(&[I]) -> Result<()>,
+            ) -> Result<()> {
+                if legs.len() == 2 {
+                    if allowed(I::n_symbol(&legs[0], &legs[1], target))? {
+                        emit(path)?;
+                    }
+                    return Ok(());
                 }
-                if n > 1 {
-                    return Err(Tensor0Error::Message(
-                        "layout only supports multiplicity-free fusion".to_string(),
-                    ));
+                let last = &legs[legs.len() - 1];
+                for inner in target.fusion_outputs(&last.dual()) {
+                    if allowed(I::n_symbol(&inner, last, target))? {
+                        path.push(inner.clone());
+                        visit(&legs[..legs.len() - 1], &inner, path, emit)?;
+                        path.pop();
+                    }
                 }
-
-                for rest in enumerate_fusion_trees(front_uncoupled, front_is_dual, &innerline)? {
-                    let FusionTreeData {
-                        mut innerlines,
-                        mut vertices,
-                        ..
-                    } = rest.into_data();
-                    innerlines.push(innerline.clone());
-                    vertices.push(0);
-
-                    trees.push(FusionTree::new(
-                        uncoupled_vec.clone(),
-                        coupled.clone(),
-                        is_dual_vec.clone(),
-                        innerlines,
-                        vertices,
-                    )?);
-                }
+                Ok(())
             }
 
+            let mut trees = Vec::new();
+            let mut path = Vec::with_capacity(uncoupled.len() - 2);
+            visit(uncoupled, coupled, &mut path, &mut |rev| {
+                trees.push(FusionTree::new(
+                    uncoupled.to_vec(),
+                    coupled.clone(),
+                    is_dual.to_vec(),
+                    rev.iter().rev().cloned().collect(),
+                    vec![0; uncoupled.len() - 1],
+                )?);
+                Ok(())
+            })?;
             Ok(trees)
         }
     }
@@ -366,10 +365,10 @@ impl<I: Sector> FusionTreeBlock<I> {
             ));
         }
 
-        let row_outputs = fusion_sectors(&row_uncoupled)
+        let row_outputs = fusion_sectors(&row_uncoupled)?
             .into_iter()
             .collect::<BTreeSet<_>>();
-        let col_outputs = fusion_sectors(&col_uncoupled)
+        let col_outputs = fusion_sectors(&col_uncoupled)?
             .into_iter()
             .collect::<BTreeSet<_>>();
         let mut trees = Vec::new();
@@ -670,6 +669,25 @@ mod tests {
         assert_eq!(innerlines, vec![vec![su2(0), su2(1)], vec![su2(2), su2(1)]]);
         assert!(trees.iter().all(|tree| tree.coupled() == &su2(0)));
         assert!(trees.iter().all(|tree| tree.vertices() == vec![0, 0, 0]));
+    }
+
+    #[test]
+    fn enumerate_su2_six_halves_preserves_paths_across_branches() {
+        let flags = [false, true, false, true, false, true];
+        let trees = enumerate_fusion_trees(&[su2(1); 6], &flags, &su2(0)).unwrap();
+        let paths = [
+            [0, 1, 0, 1],
+            [2, 1, 0, 1],
+            [0, 1, 2, 1],
+            [2, 1, 2, 1],
+            [2, 3, 2, 1],
+        ];
+        assert_eq!(trees.len(), paths.len());
+        for (tree, path) in trees.iter().zip(paths) {
+            assert_eq!(tree.innerlines(), path.map(su2));
+            assert_eq!(tree.is_dual(), flags);
+            assert_eq!(tree.vertices(), [0; 5]);
+        }
     }
 
     #[test]

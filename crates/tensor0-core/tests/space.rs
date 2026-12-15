@@ -752,6 +752,21 @@ fn product_space_returns_zero_for_missing_sector_with_correct_arity() {
 }
 
 #[test]
+fn zero_dimension_is_independent_of_product_order() {
+    let large = gs(vec![(u1(0), usize::MAX)]);
+    let two = gs(vec![(u1(0), 2)]);
+    let zero = GradedSpace::<U1Irrep>::zero(false);
+    for factors in [
+        vec![large.clone(), two.clone(), zero.clone()],
+        vec![zero, large, two],
+    ] {
+        let product = ps(factors);
+        assert_eq!(product.dim(), 0);
+        assert_eq!(product.sector_dim(&[u1(0); 3]), Some(0));
+    }
+}
+
+#[test]
 fn product_space_with_zero_factor_has_zero_dimension_and_empty_fusion() {
     let zero = GradedSpace::<U1Irrep>::zero(false);
     let nonzero = gs(vec![(u1(1), 3)]);

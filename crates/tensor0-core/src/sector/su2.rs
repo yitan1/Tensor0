@@ -77,15 +77,19 @@ impl Sector for SU2Irrep {
         Ok(SectorCardinality::Infinite)
     }
 
+    fn fusion_range_truncated(&self, rhs: &Self) -> bool {
+        self.spin2.checked_add(rhs.spin2).is_none()
+    }
+
     fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self> {
         let min = (self.spin2 - rhs.spin2).abs();
-        let max = self.spin2 + rhs.spin2;
+        let max = self.spin2.saturating_add(rhs.spin2);
         (min..=max).step_by(2).map(|spin2| SU2Irrep { spin2 })
     }
 
     fn n_symbol(a: &Self, b: &Self, c: &Self) -> usize {
         let min = (a.spin2 - b.spin2).abs();
-        let max = a.spin2 + b.spin2;
+        let max = a.spin2.saturating_add(b.spin2);
         usize::from(c.spin2 >= min && c.spin2 <= max && (c.spin2 - min) % 2 == 0)
     }
 
@@ -97,7 +101,7 @@ impl Sector for SU2Irrep {
         if Self::n_symbol(a, b, c) == 0 {
             return 0.0;
         }
-        let exponent = (a.spin2 + b.spin2 - c.spin2) / 2;
+        let exponent = (i128::from(a.spin2) + i128::from(b.spin2) - i128::from(c.spin2)) / 2;
         if exponent % 2 == 0 {
             1.0
         } else {

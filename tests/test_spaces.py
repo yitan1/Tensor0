@@ -44,6 +44,60 @@ def assert_space_sectors(sector_type, sector_dims, expected_sectors):
     assert hom((v,), (v,)).codomain.spaces == (v,)
 
 
+def test_u1_charge_must_have_a_representable_dual():
+    with pytest.raises(ValueError, match="twice-charge"):
+        space(U1Irrep, {-(2**63): 1})
+
+
+@pytest.mark.parametrize("charge,step", [(2**63 - 1, 1), (1 - 2**63, -1), (1 - 2**63, -2)])
+def test_unrepresentable_fusion_is_an_error_not_a_missing_sector(charge, step):
+    for spec, a, b in ((U1Irrep, charge, step), (U1SU2Irrep, (charge, 0), (step, 1))):
+        factors = (space(spec, {a: 1}), space(spec, {b: 1}))
+        h = hom(factors, factors)
+        with pytest.raises(ValueError, match="fusion"):
+            fuse(h.codomain)
+        with pytest.raises(ValueError, match="fusion"):
+            _native.build_sectorstructure(h)
+
+
+@pytest.mark.parametrize("spec", [SU2Irrep, U1SU2Irrep])
+def test_su2_reverse_search_keeps_valid_prefix_but_forward_fusion_must_fit(spec):
+    def factor(spin):
+        return space(spec, {spin if spec == SU2Irrep else (0, spin): 1})
+
+    prefix, half, target = map(factor, (2**63 - 2, 1, 2**63 - 1))
+    h = hom((prefix, half), (target,))
+    assert len(_native.build_sectorstructure(h).fusiontree_pairs) == 1
+    invalid = hom((target, half), (prefix,))
+    with pytest.raises(ValueError, match="fusion"):
+        fuse(invalid.codomain)
+    with pytest.raises(ValueError, match="fusion"):
+        _native.build_sectorstructure(invalid)
+
+
+def test_dimension_overflow_and_zero_factors():
+    large = space(U1Irrep, {0: 2**32})
+    zero = space(U1Irrep, {})
+    for factors in ((large, large, zero), (zero, large, large)):
+        product = hom(factors, ()).codomain
+        assert dim(product) == 0
+        assert dim(fuse(product)) == 0
+    with pytest.raises(OverflowError, match="dimension"):
+        dim(hom((large, large), ()).codomain)
+    oversized = space(SU2Irrep, {2**63 - 1: 2})
+    with pytest.raises(OverflowError, match="dimension"):
+        dim(oversized)
+    with pytest.raises(OverflowError, match="dimension"):
+        _ = hom((oversized,), ()).dims
+
+
+def test_u1_reverse_search_skips_impossible_prefixes():
+    p = space(U1Irrep, {0: 1})
+    q = space(U1Irrep, {2**63 - 1: 1, -1: 1})
+    h = hom((p, q), (p, q))
+    assert len(_native.build_sectorstructure(h).fusiontree_pairs) == 2
+
+
 def test_sector_type_constants_and_products_expose_expected_aliases():
     assert isinstance(U1Irrep, SectorType)
     assert isinstance(FermionParity, SectorType)

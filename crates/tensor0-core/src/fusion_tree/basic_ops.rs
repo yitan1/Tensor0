@@ -6,7 +6,7 @@
 
 use crate::error::{Result, Tensor0Error};
 use crate::fusion_tree::FusionTree;
-use crate::sector::Sector;
+use crate::sector::{checked_fusion_outputs, Sector};
 
 /// Splits a canonical fusion tree after its first `prefix_len` uncoupled legs.
 pub fn split<I: Sector>(
@@ -170,7 +170,7 @@ pub(crate) fn multi_fmove<I: Sector>(tree: &FusionTree<I>) -> Result<Vec<(Fusion
                 let c = &tree.uncoupled()[k];
                 for candidate in trees {
                     let (b, _) = vertex_channels(&candidate, k);
-                    for e_prime in b.fusion_outputs(c) {
+                    for e_prime in checked_fusion_outputs(b, c)? {
                         if I::n_symbol(&dual_a, d, &e_prime) == 0 {
                             continue;
                         }
@@ -247,7 +247,7 @@ pub(crate) fn multi_fmove_inv<I: Sector>(
             for k in (2..=arity).rev() {
                 let c_sector = &tree.uncoupled()[k - 1];
                 let (b, _) = vertex_channels(tree, k);
-                let outputs = a.fusion_outputs(b).collect::<Vec<_>>();
+                let outputs = checked_fusion_outputs(a, b)?.collect::<Vec<_>>();
                 let mut next_trees = Vec::new();
 
                 for candidate in trees {

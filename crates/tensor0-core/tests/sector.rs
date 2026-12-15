@@ -47,6 +47,17 @@ struct SectorCase<I: Sector> {
     first_values: Vec<I>,
 }
 
+#[test]
+fn u1_labels_and_fusion_respect_dual_range() {
+    assert!(U1Irrep::charge2(i64::MIN).is_err());
+    assert!(U1Irrep::value_at(1u128 << 64).is_err());
+    let max = u1(i64::MAX);
+    assert_eq!(max.dual().dual(), max);
+    assert_eq!(max.twist(), 1.0);
+    assert_eq!(U1Irrep::n_symbol(&max, &u1(1), &max), 0);
+    assert_eq!(max.fusion_outputs(&max.dual()).next(), Some(u1(0)));
+}
+
 fn u1_case() -> SectorCase<U1Irrep> {
     SectorCase {
         samples: vec![u1(-3), u1(-1), u1(0), u1(1), u1(2)],
@@ -244,6 +255,15 @@ fn primitive_sector_types_expose_expected_metadata() {
         BraidingStyle::Bosonic,
         SectorCardinality::Finite(4),
     );
+}
+
+#[test]
+fn su2_reverse_candidates_keep_representable_channels_at_the_limit() {
+    let max = su2(i64::MAX);
+    let prefix = su2(i64::MAX - 1);
+    assert_eq!(max.fusion_outputs(&su2(1)).collect::<Vec<_>>(), [prefix]);
+    assert_eq!(SU2Irrep::n_symbol(&max, &su2(1), &prefix), 1);
+    assert_eq!(SU2Irrep::r_symbol(&max, &su2(1), &prefix), -1.0);
 }
 
 #[test]

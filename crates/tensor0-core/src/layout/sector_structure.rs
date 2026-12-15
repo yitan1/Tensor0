@@ -150,7 +150,7 @@ pub fn build_sector_structure<I: Sector>(space: &HomSpace<I>) -> Result<SectorSt
     let codomain = space.codomain().sector_support();
     let domain = space.domain().sector_support();
     let sector_key = sector_structure_key_from_supports(&codomain, &domain);
-    let blocksectors = hom_block_sectors_from_supports(&codomain, &domain);
+    let blocksectors = hom_block_sectors_from_supports(&codomain, &domain)?;
     let mut fusiontree_pairs = Vec::new();
     for blocksector in &blocksectors {
         let row_trees = codomain.fusion_trees(blocksector)?;
@@ -198,7 +198,7 @@ fn product_sector_key<I: Sector>(
 fn hom_block_sectors_from_supports<I: Sector>(
     codomain: &ProductSectorSupport<I>,
     domain: &ProductSectorSupport<I>,
-) -> Vec<I> {
+) -> Result<Vec<I>> {
     let codomain_len = codomain.sectors.len();
     let domain_len = domain.sectors.len();
 
@@ -210,13 +210,13 @@ fn hom_block_sectors_from_supports<I: Sector>(
             .cloned()
             .collect::<Vec<_>>();
         blocksectors.sort();
-        return blocksectors;
+        return Ok(blocksectors);
     }
 
-    let codomain_blocksectors = codomain.block_sectors();
-    let domain_blocksectors = domain.block_sectors();
+    let codomain_blocksectors = codomain.block_sectors()?;
+    let domain_blocksectors = domain.block_sectors()?;
 
-    if domain_len <= codomain_len {
+    Ok(if domain_len <= codomain_len {
         let codomain_set = codomain_blocksectors.into_iter().collect::<BTreeSet<_>>();
         domain_blocksectors
             .into_iter()
@@ -228,5 +228,5 @@ fn hom_block_sectors_from_supports<I: Sector>(
             .into_iter()
             .filter(|sector| domain_set.contains(sector))
             .collect()
-    }
+    })
 }

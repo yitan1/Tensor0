@@ -1,4 +1,4 @@
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use tensor0_core::sector::{
@@ -119,10 +119,12 @@ macro_rules! dispatch_binary_space_predicate {
 #[pyfunction]
 pub(crate) fn dim(space: &Bound<'_, PyAny>) -> PyResult<usize> {
     if let Ok(space) = space.extract::<PyRef<'_, PyElementarySpace>>() {
-        return Ok(elementary_dim(&space.inner));
+        return elementary_dim(&space.inner)
+            .ok_or_else(|| PyOverflowError::new_err("graded space dimension overflowed"));
     }
     if let Ok(space) = space.extract::<PyRef<'_, PyProductSpace>>() {
-        return Ok(product_dim(space.inner()));
+        return product_dim(space.inner())
+            .ok_or_else(|| PyOverflowError::new_err("product space dimension overflowed"));
     }
     Err(PyTypeError::new_err(
         "dim() requires an ElementarySpace or ProductSpace",
@@ -192,20 +194,20 @@ pub(crate) fn is_epimorphic(
     dispatch_binary_space_predicate!(&left.inner, &right.inner, is_epimorphic)
 }
 
-fn elementary_dim(space: &GradedSpaceInner) -> usize {
+fn elementary_dim(space: &GradedSpaceInner) -> Option<usize> {
     match space {
-        GradedSpaceInner::Trivial(space) => space.dim(),
-        GradedSpaceInner::U1Irrep(space) => space.dim(),
-        GradedSpaceInner::SU2Irrep(space) => space.dim(),
-        GradedSpaceInner::FermionParity(space) => space.dim(),
-        GradedSpaceInner::Z2Irrep(space) => space.dim(),
-        GradedSpaceInner::Z3Irrep(space) => space.dim(),
-        GradedSpaceInner::Z4Irrep(space) => space.dim(),
-        GradedSpaceInner::U1IrrepFermionParity(space) => space.dim(),
-        GradedSpaceInner::FermionParityU1Irrep(space) => space.dim(),
-        GradedSpaceInner::U1SU2Irrep(space) => space.dim(),
-        GradedSpaceInner::FermionParitySU2Irrep(space) => space.dim(),
-        GradedSpaceInner::FermionParityU1SU2Irrep(space) => space.dim(),
+        GradedSpaceInner::Trivial(space) => space.checked_dim(),
+        GradedSpaceInner::U1Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::SU2Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::FermionParity(space) => space.checked_dim(),
+        GradedSpaceInner::Z2Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::Z3Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::Z4Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::U1IrrepFermionParity(space) => space.checked_dim(),
+        GradedSpaceInner::FermionParityU1Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::U1SU2Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::FermionParitySU2Irrep(space) => space.checked_dim(),
+        GradedSpaceInner::FermionParityU1SU2Irrep(space) => space.checked_dim(),
     }
 }
 
@@ -226,20 +228,20 @@ fn elementary_reduced_dim(space: &GradedSpaceInner) -> usize {
     }
 }
 
-fn product_dim(space: &ProductSpaceInner) -> usize {
+fn product_dim(space: &ProductSpaceInner) -> Option<usize> {
     match space {
-        ProductSpaceInner::Trivial(space) => space.dim(),
-        ProductSpaceInner::U1Irrep(space) => space.dim(),
-        ProductSpaceInner::SU2Irrep(space) => space.dim(),
-        ProductSpaceInner::FermionParity(space) => space.dim(),
-        ProductSpaceInner::Z2Irrep(space) => space.dim(),
-        ProductSpaceInner::Z3Irrep(space) => space.dim(),
-        ProductSpaceInner::Z4Irrep(space) => space.dim(),
-        ProductSpaceInner::U1IrrepFermionParity(space) => space.dim(),
-        ProductSpaceInner::FermionParityU1Irrep(space) => space.dim(),
-        ProductSpaceInner::U1SU2Irrep(space) => space.dim(),
-        ProductSpaceInner::FermionParitySU2Irrep(space) => space.dim(),
-        ProductSpaceInner::FermionParityU1SU2Irrep(space) => space.dim(),
+        ProductSpaceInner::Trivial(space) => space.checked_dim(),
+        ProductSpaceInner::U1Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::SU2Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::FermionParity(space) => space.checked_dim(),
+        ProductSpaceInner::Z2Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::Z3Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::Z4Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::U1IrrepFermionParity(space) => space.checked_dim(),
+        ProductSpaceInner::FermionParityU1Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::U1SU2Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::FermionParitySU2Irrep(space) => space.checked_dim(),
+        ProductSpaceInner::FermionParityU1SU2Irrep(space) => space.checked_dim(),
     }
 }
 

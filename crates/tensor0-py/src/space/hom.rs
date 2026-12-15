@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use pyo3::exceptions::{PyIndexError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyTuple;
@@ -286,7 +286,11 @@ impl PyHomSpace {
 
     #[getter]
     fn dims(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyTuple::new(py, self.inner.dims())?.into_any().unbind())
+        let dims = self
+            .inner
+            .checked_dims()
+            .ok_or_else(|| PyOverflowError::new_err("graded space dimension overflowed"))?;
+        Ok(PyTuple::new(py, dims)?.into_any().unbind())
     }
 
     #[getter]
@@ -383,8 +387,8 @@ impl HomSpaceInner {
         dispatch_homspace_value!(self, sector_spec)
     }
 
-    fn dims(&self) -> Vec<usize> {
-        dispatch_homspace_value!(self, dims)
+    fn checked_dims(&self) -> Option<Vec<usize>> {
+        dispatch_homspace_value!(self, checked_dims)
     }
 
     fn sector_key(&self) -> HomSpaceSectorKey {

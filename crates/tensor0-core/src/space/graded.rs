@@ -139,6 +139,10 @@ impl<I: Sector> GradedSpace<I> {
             .unwrap_or(0)
     }
 
+    pub(crate) fn is_zero(&self) -> bool {
+        self.sector_dims.is_empty()
+    }
+
     pub fn has_sector(&self, sector: &I) -> bool {
         self.sector_dim(sector) != 0
     }
@@ -156,24 +160,21 @@ impl<I: Sector> GradedSpace<I> {
     }
 
     pub fn dim(&self) -> usize {
+        self.checked_dim()
+            .expect("graded space dimension overflowed")
+    }
+
+    pub fn checked_dim(&self) -> Option<usize> {
         self.sector_dims
             .iter()
-            .map(|(sector, dim)| {
+            .try_fold(0usize, |total, (sector, dim)| {
                 let quantum_dim = if self.is_dual {
                     sector.dual().quantum_dim()
                 } else {
                     sector.quantum_dim()
                 };
-                quantum_dim
-                    .checked_mul(*dim)
-                    .expect("graded space dimension overflowed")
+                total.checked_add(quantum_dim.checked_mul(*dim)?)
             })
-            .try_fold(0usize, |total, dim| {
-                total
-                    .checked_add(dim)
-                    .ok_or("graded space dimension overflowed")
-            })
-            .expect("graded space dimension overflowed")
     }
 
     pub fn direct_sum(&self, rhs: &Self) -> Result<Self> {

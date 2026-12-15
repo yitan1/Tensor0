@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::error::{Result, Tensor0Error};
 use crate::fusion_tree::FusionTree;
-use crate::sector::{FusionStyle, Sector};
+use crate::sector::{checked_fusion_outputs, FusionStyle, Sector};
 
 use super::graded::GradedSpace;
 use super::spec::ProductSpaceSpec;
@@ -111,15 +111,12 @@ impl<I: Sector> ProductSpace<I> {
     }
 
     pub fn dim(&self) -> usize {
-        self.factors
-            .iter()
-            .map(GradedSpace::dim)
-            .try_fold(1usize, |total, dim| {
-                total
-                    .checked_mul(dim)
-                    .ok_or("product space dimension overflowed")
-            })
+        self.checked_dim()
             .expect("product space dimension overflowed")
+    }
+
+    pub fn checked_dim(&self) -> Option<usize> {
+        checked_dimension_product(self.factors.iter().map(GradedSpace::checked_dim))
     }
 
     pub fn sector_dims(&self, sectors: &[I]) -> Option<Vec<usize>> {
@@ -141,17 +138,11 @@ impl<I: Sector> ProductSpace<I> {
             return None;
         }
 
-        Some(
+        checked_dimension_product(
             self.factors
                 .iter()
                 .zip(sectors)
-                .map(|(factor, sector)| factor.sector_dim(sector))
-                .try_fold(1usize, |total, dim| {
-                    total
-                        .checked_mul(dim)
-                        .ok_or("product sector dimension overflowed")
-                })
-                .expect("product sector dimension overflowed"),
+                .map(|(factor, sector)| Some(factor.sector_dim(sector))),
         )
     }
 
@@ -199,11 +190,11 @@ impl<I: Sector> ProductSectorSupport<I> {
         tuples
     }
 
-    pub(crate) fn block_sectors(&self) -> Vec<I> {
+    pub(crate) fn block_sectors(&self) -> Result<Vec<I>> {
         if self.sectors.iter().any(Vec::is_empty) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match self.sectors.len() {
+        Ok(match self.sectors.len() {
             0 => vec![I::unit()],
             1 => {
                 let mut blocksectors = self.sectors[0].clone();
@@ -216,14 +207,14 @@ impl<I: Sector> ProductSectorSupport<I> {
                     let mut next = BTreeSet::new();
                     for prefix in &reachable {
                         for sector in factor {
-                            next.extend(prefix.fusion_outputs(sector));
+                            next.extend(checked_fusion_outputs(prefix, sector)?);
                         }
                     }
                     reachable = next;
                 }
                 reachable.into_iter().collect()
             }
-        }
+        })
     }
 
     pub(crate) fn fusion_trees(&self, coupled: &I) -> Result<Vec<FusionTree<I>>> {
@@ -239,6 +230,18 @@ impl<I: Sector> ProductSectorSupport<I> {
         )?;
         Ok(trees)
     }
+}
+
+fn checked_dimension_product(dims: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    // A later zero factor makes even an overflowing prefix irrelevant.
+    let mut product = Some(1usize);
+    for dim in dims {
+        if dim == Some(0) {
+            return Some(0);
+        }
+        product = product.and_then(|n| n.checked_mul(dim?));
+    }
+    product
 }
 
 fn visit_target_fusion_trees<I, F>(
@@ -340,6 +343,9 @@ pub fn fuse_product_space<I: Sector>(product: &ProductSpace<I>) -> Result<Graded
         ));
     }
 
+    if product.factors().iter().any(GradedSpace::is_zero) {
+        return Ok(GradedSpace::zero(false));
+    }
     let mut factors = product.factors().iter();
     let Some(first) = factors.next() else {
         return GradedSpace::new(vec![(I::unit(), 1)], false);
@@ -370,7 +376,7 @@ fn fuse_two_spaces<I: Sector>(
     let mut dims = std::collections::BTreeMap::<I, usize>::new();
     for (left_sector, left_dim) in left.sectors() {
         for (right_sector, right_dim) in right.sectors() {
-            for coupled in left_sector.fusion_outputs(&right_sector) {
+            for coupled in checked_fusion_outputs(&left_sector, &right_sector)? {
                 let multiplicity = I::n_symbol(&left_sector, &right_sector, &coupled);
                 if multiplicity == 0 {
                     continue;
@@ -437,7 +443,7 @@ mod tests {
         let support = product.sector_support();
         let mut blocksectors = BTreeSet::new();
         for tuple in support.sector_tuples() {
-            blocksectors.extend(fusion_sectors(&tuple));
+            blocksectors.extend(fusion_sectors(&tuple).unwrap());
         }
         blocksectors.into_iter().collect()
     }
@@ -446,7 +452,7 @@ mod tests {
         product: &ProductSpace<I>,
     ) {
         assert_eq!(
-            product.sector_support().block_sectors(),
+            product.sector_support().block_sectors().unwrap(),
             tuple_block_sector_reference(product),
         );
     }
@@ -464,7 +470,7 @@ mod tests {
         extra_targets: &[I],
     ) {
         let support = product.sector_support();
-        let mut targets = support.block_sectors();
+        let mut targets = support.block_sectors().unwrap();
         targets.extend_from_slice(extra_targets);
         targets.sort();
         targets.dedup();

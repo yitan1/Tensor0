@@ -59,10 +59,17 @@ impl<I: Sector> HomSpace<I> {
     }
 
     pub fn dims(&self) -> Vec<usize> {
-        let mut dims = Vec::with_capacity(self.numind());
-        dims.extend(self.codomain.factors().iter().map(GradedSpace::dim));
-        dims.extend(self.domain.factors().iter().map(GradedSpace::dim));
-        dims
+        self.checked_dims()
+            .expect("graded space dimension overflowed")
+    }
+
+    pub fn checked_dims(&self) -> Option<Vec<usize>> {
+        self.codomain
+            .factors()
+            .iter()
+            .chain(self.domain.factors())
+            .map(GradedSpace::checked_dim)
+            .collect()
     }
 
     pub fn visible_leg(&self, index: usize) -> Result<GradedSpace<I>> {

@@ -10,7 +10,7 @@ use crate::error::{Result, Tensor0Error};
 use crate::fusion_tree::{
     enumerate_fusion_trees, FusionTree, FusionTreeBlock, FusionTreeBlockIndex, FusionTreePair,
 };
-use crate::sector::{BraidingStyle, FusionStyle, Sector};
+use crate::sector::{checked_fusion_outputs, BraidingStyle, FusionStyle, Sector};
 
 use super::auxiliary::{linearize_permutation, permutation_to_swaps};
 use super::duality_ops::{repartition_block, repartition_pair};
@@ -148,11 +148,18 @@ fn braid_tree<I: Sector>(
                 if permutation[j] > permutation[i] {
                     let a = &tree.uncoupled()[permutation[j]];
                     let b = &tree.uncoupled()[permutation[i]];
-                    let output = a
-                        .fusion_outputs(b)
-                        .next()
-                        .expect("UniqueFusion sectors have one fusion output");
-                    coeff *= I::r_symbol(a, b, &output);
+                    if let Some(output) = a.fusion_outputs(b).next() {
+                        coeff *= I::r_symbol(a, b, &output);
+                    } else {
+                        // An inversion need not be a channel of either tree. If its
+                        // U(1) sum overflows, dualizing b preserves the real exchange
+                        // sign of the supported symmetric UniqueFusion sectors.
+                        let dual = b.dual();
+                        let output = checked_fusion_outputs(a, &dual)?
+                            .next()
+                            .expect("checked fusion has a channel");
+                        coeff *= I::r_symbol(a, &dual, &output);
+                    }
                 }
             }
         }
@@ -357,10 +364,7 @@ fn artin_braid_multiplicity_free_terms<I: Sector>(
     let outputs2 = e.fusion_outputs(&b.dual()).collect::<Vec<_>>();
 
     let mut terms = Vec::new();
-    for c_prime in a
-        .fusion_outputs(d)
-        .filter(|sector| outputs2.contains(sector))
-    {
+    for c_prime in checked_fusion_outputs(a, d)?.filter(|sector| outputs2.contains(sector)) {
         let coeff = if inv {
             // GenericFusion/complex symbols must restore TensorKit's conjugation here.
             I::r_symbol(d, c, e)

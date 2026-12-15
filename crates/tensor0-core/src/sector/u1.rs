@@ -18,6 +18,11 @@ pub struct U1Irrep {
 impl U1Irrep {
     /// Construct from twice-charge. For example, `charge2(1)` means charge `1/2`.
     pub fn charge2(charge2: i64) -> Result<U1Irrep> {
+        if charge2 == i64::MIN {
+            return Err(Tensor0Error::Message(
+                "U1 twice-charge must have a representable dual".to_string(),
+            ));
+        }
         Ok(U1Irrep { charge2 })
     }
 }
@@ -46,10 +51,7 @@ impl Sector for U1Irrep {
 
     fn dual(&self) -> Self {
         U1Irrep {
-            charge2: self
-                .charge2
-                .checked_neg()
-                .expect("U1Irrep dual twice-charge overflowed"),
+            charge2: -self.charge2,
         }
     }
 
@@ -70,21 +72,19 @@ impl Sector for U1Irrep {
     }
 
     fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self> {
-        std::iter::once(U1Irrep {
-            charge2: self
-                .charge2
-                .checked_add(rhs.charge2)
-                .expect("U1Irrep fusion twice-charge overflowed"),
-        })
+        self.charge2
+            .checked_add(rhs.charge2)
+            .filter(|&charge2| charge2 != i64::MIN)
+            .map(|charge2| U1Irrep { charge2 })
+            .into_iter()
     }
 
     fn n_symbol(a: &Self, b: &Self, c: &Self) -> usize {
-        usize::from(
-            a.charge2
-                .checked_add(b.charge2)
-                .expect("U1Irrep fusion twice-charge overflowed")
-                == c.charge2,
-        )
+        usize::from(a.charge2.checked_add(b.charge2) == Some(c.charge2))
+    }
+
+    fn twist(&self) -> f64 {
+        1.0
     }
 
     fn r_symbol(a: &Self, b: &Self, c: &Self) -> f64 {
@@ -137,13 +137,6 @@ fn u1_charge2_at(index: u128) -> Result<i64> {
         return i64::try_from(charge2).map_err(|_| Tensor0Error::SectorIndexOverflow);
     }
 
-    let magnitude = index / 2;
-    if magnitude == (i64::MAX as u128) + 1 {
-        Ok(i64::MIN)
-    } else {
-        let magnitude = i64::try_from(magnitude).map_err(|_| Tensor0Error::SectorIndexOverflow)?;
-        magnitude
-            .checked_neg()
-            .ok_or(Tensor0Error::SectorIndexOverflow)
-    }
+    let magnitude = i64::try_from(index / 2).map_err(|_| Tensor0Error::SectorIndexOverflow)?;
+    Ok(-magnitude)
 }

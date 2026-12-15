@@ -63,7 +63,13 @@ pub trait Sector: Clone + Eq + Ord + std::hash::Hash + Sized + 'static {
     fn braiding_style() -> BraidingStyle;
     fn cardinality() -> Result<SectorCardinality>;
 
-    /// Enumerates fusion outputs once in canonical sector order.
+    /// Whether the representable channels omit part of a nonempty fusion range.
+    fn fusion_range_truncated(&self, _rhs: &Self) -> bool {
+        false
+    }
+
+    /// Enumerates representable fusion outputs once in canonical sector order.
+    /// An out-of-range U(1) sum has no representable output.
     fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self>;
     fn n_symbol(a: &Self, b: &Self, c: &Self) -> usize;
     fn f_symbol(a: &Self, b: &Self, c: &Self, d: &Self, e: &Self, f: &Self) -> Result<f64> {
@@ -110,6 +116,9 @@ pub trait SectorTuple: Clone + Eq + Ord + std::hash::Hash + Sized + 'static {
     fn fusion_style() -> FusionStyle;
     fn braiding_style() -> BraidingStyle;
     fn cardinality() -> Result<SectorCardinality>;
+    fn fusion_range_truncated(&self, _rhs: &Self) -> bool {
+        false
+    }
     fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self>;
     fn n_symbol(a: &Self, b: &Self, c: &Self) -> usize;
     fn f_symbol(a: &Self, b: &Self, c: &Self, d: &Self, e: &Self, f: &Self) -> Result<f64>;

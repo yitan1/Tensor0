@@ -79,6 +79,10 @@ impl<T: SectorTuple> Sector for ProductSector<T> {
         T::cardinality()
     }
 
+    fn fusion_range_truncated(&self, rhs: &Self) -> bool {
+        self.sectors.fusion_range_truncated(&rhs.sectors)
+    }
+
     fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self> {
         self.sectors
             .fusion_outputs(&rhs.sectors)
@@ -193,6 +197,10 @@ macro_rules! impl_sector_tuple {
 
             fn cardinality() -> Result<SectorCardinality> {
                 combine_cardinality(&[$($name::cardinality()?),+])
+            }
+
+            fn fusion_range_truncated(&self, rhs: &Self) -> bool {
+                $(self.$index.fusion_range_truncated(&rhs.$index))||+
             }
 
             fn fusion_outputs(&self, rhs: &Self) -> impl Iterator<Item = Self> {
