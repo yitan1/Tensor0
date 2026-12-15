@@ -1,4 +1,4 @@
-"""Native CUDA graph replay and combined-grid fallback for multi-record Update."""
+"""Native CUDA graph replay and large combined grid for multi-record Update."""
 
 import subprocess
 
@@ -12,7 +12,7 @@ def update_validation_binary(tmp_path_factory):
     return build_contract("update_validation", tmp_path_factory)
 
 
-@pytest.mark.parametrize("args", [[], ["fallback"]])
+@pytest.mark.parametrize("args", [[], ["large-grid"]])
 def test_cuda_update_validation(update_validation_binary, args):
     result = subprocess.run(
         [str(update_validation_binary), *args], text=True, capture_output=True, timeout=90
@@ -20,4 +20,4 @@ def test_cuda_update_validation(update_validation_binary, args):
     if result.returncode == 77:
         pytest.skip(result.stdout.strip())
     assert result.returncode == 0, result.stdout + result.stderr
-    assert ("fallback 65536 blocks" if args else "graph 3 replay") in result.stdout
+    assert ("indexed 65536 blocks" if args else "graph 3 replay") in result.stdout

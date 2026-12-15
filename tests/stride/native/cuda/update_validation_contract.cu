@@ -88,19 +88,20 @@ void alias() {
   }
   std::cout<<"fused alias passed\n";
 }
-void fallback() {
+void large_grid() {
   constexpr int64_t half=8388608, size=2*half;
   Case c({1,1,size,2,1,0,0,half,0,1,1,0,half,half,0,1},1);
+  req(c.state->map_blocks==65536,"incorrect combined Update grid");
   c.source.put(std::vector<float>{7},c.stream);
   c.base.put(std::vector<float>(size,3),c.stream);
   c.alpha.put(std::vector<float>{2},c.stream);
   c.beta.put(std::vector<float>{4},c.stream);
   ck(cudaStreamSynchronize(c.stream));
   c.invoke(); std::vector<float> out(size); c.result.get(out,c.stream);
-  for(float x:out) req(x==26.f,"fallback output mismatch");
-  std::cout<<"fallback 65536 blocks 2 records passed\n";
+  for(float x:out) req(x==26.f,"large grid output mismatch");
+  std::cout<<"indexed 65536 blocks 2 records passed\n";
 }
 int main(int argc,char** argv) {
-  try { if(argc>1) fallback(); else {graph(); alias();} return 0; }
+  try { if(argc>1) large_grid(); else {graph(); alias();} return 0; }
   catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -15,7 +15,13 @@ struct OwnerFiberSchedule {
 struct OwnerFiberLayout {
   std::vector<int64_t> words;
   std::vector<OwnerFiberSchedule> schedules;
+  uint64_t map_blocks = 0;
 };
+
+constexpr unsigned kMapThreads = 256;
+inline uint64_t MapBlocks(uint64_t owners) {
+  return owners == 0 ? 0 : std::min<uint64_t>((owners - 1) / kMapThreads + 1, 65535);
+}
 
 constexpr uint64_t kDotChunk = 1024;
 inline uint64_t DotChunks(uint64_t contributions) {

@@ -128,6 +128,26 @@ void Classifier() {
   }
 }
 
+void IndexedPlans() {
+  const std::vector<int64_t> maps{1,8,8,2, 1,0,0,4,1,2, 1,4,1,4,1,2};
+  auto plan = Prepare(maps, {}, true);
+  Require(plan->map_blocks == 2 && plan->full_write, "disjoint unit maps not indexed");
+  Require(Prepare(maps, {})->map_blocks == 0, "unproven maps indexed");
+  Require(Prepare(maps, {0}, true)->map_blocks == 0, "weighted maps indexed");
+  const std::vector<int64_t> fiber{1,8,8,2, 0,0,0, 1,1,1,3,1,0};
+  Require(Prepare(fiber, {})->schedules.back().contributions == 3, "generic fiber rejected");
+  const int64_t coefficient = 0;
+  for (size_t count : {0, 1}) {
+    auto state = native::InstantiateAccumulation({fiber.data(), fiber.size()}, {&coefficient, count}, 1);
+    Require(!state.has_value() && state.error().message().find("injective") != std::string::npos,
+            "disjoint accumulation accepted a reduction fiber");
+  }
+  for (int64_t flag : {-1, 2}) {
+    auto state = native::InstantiateAccumulation({maps.data(), maps.size()}, {}, flag);
+    Require(!state.has_value(), "invalid disjoint flag accepted");
+  }
+}
+
 void InvalidStaticPlans() {
   const auto created = Tensor0StrideCudaAccumulationPreparedCreatedCount();
   const auto destroyed = Tensor0StrideCudaAccumulationPreparedDestroyedCount();
@@ -485,7 +505,7 @@ int main() {
     Cuda(status);
     const auto created = Tensor0StrideCudaAccumulationPreparedCreatedCount();
     const auto destroyed = Tensor0StrideCudaAccumulationPreparedDestroyedCount();
-    Classifier(); InvalidStaticPlans(); Rejections(); Successes(); FullWriteValidation(); RawOwnedFiberAddresses(); RejectRawCollisions(); ReuseCoefficients(); SparseMapReuse(); StreamDependency();
+    Classifier(); IndexedPlans(); InvalidStaticPlans(); Rejections(); Successes(); FullWriteValidation(); RawOwnedFiberAddresses(); RejectRawCollisions(); ReuseCoefficients(); SparseMapReuse(); StreamDependency();
     Require(Tensor0StrideCudaAccumulationPreparedCreatedCount() - created ==
             Tensor0StrideCudaAccumulationPreparedDestroyedCount() - destroyed,
             "Accumulation prepared state leaked");

@@ -20,8 +20,8 @@ def test_cuda_copy_native_contract(copy_contract_binary):
     run_contract(copy_contract_binary, "copy")
 
 
-def test_cuda_copy_grid_fallback(copy_contract_binary):
-    completed = subprocess.run([str(copy_contract_binary), "--fallback"],
+def test_cuda_copy_large_grid(copy_contract_binary):
+    completed = subprocess.run([str(copy_contract_binary), "--large-grid"],
                                text=True, capture_output=True, timeout=90)
     if completed.returncode == 77:
         pytest.skip(completed.stdout.strip())

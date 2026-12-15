@@ -28,7 +28,8 @@ def test_extension_exposes_only_native_stride_registration() -> None:
         "_stride_cuda_available", "_stride_cuda_registration",
         "_stride_native_registration", "_stride_native_prepared_stats",
         "_stride_native_worker_limit", "_set_stride_native_worker_limit",
-        "_stride_prepare_layout", "_stride_pack_owner_fiber", "_stride_dot_scratch_capacity", "_stride_sum_scratch_capacity", "_stride_cuda_copy_prepared_stats",
+        "_stride_encode_layout", "_stride_prepare_layout", "_stride_pack_owner_fiber",
+        "_stride_dot_scratch_capacity", "_stride_sum_scratch_capacity", "_stride_cuda_copy_prepared_stats",
         "_stride_cuda_update_prepared_stats", "_stride_cuda_accumulation_prepared_stats",
         "_stride_cuda_dot_prepared_stats", "_stride_cuda_reduction_prepared_stats",
     }

@@ -93,10 +93,20 @@ Scheduling follows the CPU's safety principle without executing on CPU:
   launch, even with zero coefficients or an empty batch.
 
 Records normally launch in order on the XLA stream. When the layout producer
-proves cross-record destinations disjoint, eligible records can share a launch
-without changing their arithmetic; other cases retain ordered execution. Output
-holes remain zero, and zero coefficients still skip source reads. This does not
-expand dtype, layout or AD support.
+guarantees at most one contribution per output address, eligible records can
+share a launch. As on CPU, setting the internal `outputs_disjoint` flag requires
+injective destinations within each record (checked) and disjoint destinations
+across records (guaranteed by the producer).
+The inline table handles up to 64 records and 65,535 blocks. Beyond either
+limit, unweighted multi-record layouts with at most one contribution per
+output use the same block index as Copy and Update. They still add each value to positive
+zero, rather than copying its bits. Multi-contribution fibers require ordinary
+accumulation without the flag. For single-contribution
+layouts with one coefficient dtype, weighted records use successive inline
+tables in record order. Mixed coefficient dtypes retain per-record launches.
+Output holes are cleared once before the first launch, and zero
+coefficients still skip source reads. This does not expand dtype, layout or AD
+support.
 
 The candidate Python package and rebuilt CUDA companion must be used together;
 neither is compatible with the other half of the published 0.3.0 pair. Release
@@ -328,9 +338,10 @@ from CUDA execution and do not guarantee bitwise equality. CPU Copy/Update may
 reorder independent map iterations within private execution plans without changing
 the canonical prepared records. CUDA Copy, Update,
 Accumulation and Dot validate the supplied semantic host attribute at FFI
-instantiate and store decoded records, element counts, packed owner/fiber
-schedules and the expected device operand length in separate immutable host
-states owned by the executable. Update stores each record's identity-mapping
+instantiate and store decoded records, element counts and the expected device
+operand length in separate immutable host states owned by the executable.
+Copy and Update retain the combined block count, while Accumulation and Dot
+retain per-record owner/fiber schedules. Update stores each record's identity-mapping
 predicate; Accumulation stores the static mapping from records to coefficient
 operands and scratch capacity, retaining empty records. Dot also stores its
 conjugation mode and static scratch capacity. Reduction stores its scratch
@@ -352,25 +363,33 @@ checked on every call before any writes. No native device cache is introduced.
 Every layout transform must update the authoritative preparation result
 before host and device encoding; changing host records alone is insufficient.
 
-After validating host metadata and buffer relationships, Dot,
-Accumulation and Reduction zero output. Copy skips zeroing when one injective
+After validating host metadata and buffer relationships, Dot and Reduction
+zero output. Accumulation can skip the separate zero fill when a grouped
+launch writes every output starting from positive zero; otherwise it clears
+output first. Copy skips zeroing when one injective
 record fully covers output; Update skips copying base to a distinct output in
 that case. Otherwise Copy zeroes output and Update copies base when needed.
-For multiple Copy or Update records, the executor can launch their packed owner
-blocks in one grid (up to 65535 blocks); a larger combined grid, one record,
-zero batches or no work retains the original per-record route. Copy threads
-scan the packed block-to-record mapping; Update resolves it once per block and
-broadcasts the selected record to its threads. Both use the existing XLA-owned
-descriptor, without an additional device allocation or host-to-device operand.
-This grouping requires disjoint destinations across Copy/Update records, as
+For indexed Copy, Update or Accumulation, the native packer adds two i64 words per
+record to the XLA-owned device descriptor: an exclusive block end and a record
+cursor. The kernel locates each block by binary search, skipping empty records.
+Grid x spans the blocks for one batch, splitting launches only at the CUDA x
+dimension limit. Grid y distributes flattened batch work without rebuilding the
+index, allowing one block to process several batches of a short record.
+Each indexed block uses one warp (32 threads). The grid is still sized in
+units of 256 elements, with a grid-stride loop covering longer records.
+A single record uses the original unindexed kernel. No extra device
+operand is required. Rebuild the core and CUDA companion together: the new
+Copy, Update and Accumulation instantiation symbols prevent registration with
+a companion that expects the old packed layout. The semantic host descriptor
+is unchanged. This grouping requires disjoint destinations across records, as
 specified by the producer contract; native does not validate cross-record
 disjointness. Update still copies the base before writes when needed and retains
-its typed per-batch coefficient and zero/no-read semantics. Accumulation and
-Reduction choose sequential owner or shared parallel partial/finish execution
+its typed per-batch coefficient and zero/no-read semantics. Ungrouped
+Accumulation and Reduction choose sequential owner or shared parallel partial/finish execution
 per record. Dot uses the same sequential kernel for a single contribution, and
 the parallel fiber strategy for longer records; single-chunk fibers write
-directly to output. Accumulation, Reduction and Dot retain ordered per-record
-launches; Copy/Update's grouped blocks need no ordering across disjoint records.
+directly to output. Overlapping Accumulation, Reduction and Dot retain ordered
+per-record launches; grouped blocks need no ordering across disjoint records.
 All launches use the XLA-provided stream.
 Update, Accumulation and Reduction read coefficients on device. No handler reads device data on host or allocates
 device memory per

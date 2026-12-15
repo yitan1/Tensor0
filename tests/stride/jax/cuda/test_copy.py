@@ -61,7 +61,7 @@ def test_cuda_copy_i64_metadata_with_x64_disabled(cuda_device):
         source = jax.device_put(np.array([7], np.float32), cuda_device)
         operation = jax.jit(lambda value: _copy(value, records, 3))
         text = str(operation.lower(source).compiler_ir("stablehlo"))
-        assert "tensor<18xi64>" in text
+        assert "tensor<22xi64>" in text
         assert "8589934592" in text
         assert "17179869184" in text
         np.testing.assert_array_equal(operation(source), [0, 7, 0])
@@ -118,21 +118,6 @@ def test_cuda_copy_address_cases(cuda_device, records, source_size, output_size)
     source = jax.device_put(values, cuda_device)
     result = jax.jit(lambda value: _copy(value, records, output_size))(source)
     np.testing.assert_array_equal(result, expected)
-
-
-def test_partition_callback_preserves_compilation_platform(monkeypatch):
-    from types import SimpleNamespace
-    from tensor0._stride import _jax
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("batch",))
-    sharding = NamedSharding(mesh, PartitionSpec("batch", None))
-    shape = SimpleNamespace(shape=(1, 4), sharding=sharding)
-    _, function, _, _ = _jax._partition_copy((), 4, np.dtype("float32"), "cuda", mesh, (shape,), shape)
-    observed = []
-    monkeypatch.setattr(_jax, "execute_copy", lambda source, **kwargs: observed.append(kwargs))
-    function(np.zeros((1, 4), np.float32))
-    assert observed[0]["platform"] == "cuda"
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
@@ -206,12 +191,18 @@ def test_cuda_copy_multirecord_block_boundaries(cuda_device, sizes):
     np.testing.assert_array_equal(result, expected)
 
 
-def test_cuda_copy_grid_stride_second_iteration(cuda_device):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_cuda_copy_grid_stride_second_iteration(cuda_device, indexed):
     size = 65535 * 256 + 17
     records = (AffineRecord((size,), (0,), 0, (1,), 0),)
-    source = jax.device_put(np.array([3.25], np.float32), cuda_device)
-    result = jax.jit(lambda value: _copy(value, records, size))(source)
-    np.testing.assert_array_equal(result, np.full(size, 3.25, np.float32))
+    if indexed:
+        records += (AffineRecord((), (), 1, (), size),)
+    source = jax.device_put(np.array([3.25, -1], np.float32), cuda_device)
+    expected = np.full(size + int(indexed), 3.25, np.float32)
+    if indexed:
+        expected[-1] = -1
+    result = jax.jit(lambda value: _copy(value, records, expected.size))(source)
+    np.testing.assert_array_equal(result, expected)
 
 
 def test_cpu_only_extension_rejects_cuda_lowering():

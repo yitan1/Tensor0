@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ... import _native
 from .._layout import AffineRecord, INT64_MAX, INT64_MIN, UINT64_MAX
 
 
@@ -13,23 +14,7 @@ def encode_layout(
     Map, Dot, and accumulation share this representation, not their validation.
     The selected native handler determines the operation's address contract.
     """
-    def size(value: int) -> int:
-        if type(value) is not int or not 0 <= value <= INT64_MAX:
-            raise ValueError("layout sizes and offsets must fit nonnegative int64")
-        return value
-
-    words = [1, size(source_size), size(output_size), len(records)]
-    for record in records:
-        rank = len(record.logical_shape)
-        if len(record.source_strides) != rank or len(record.destination_strides) != rank:
-            raise ValueError("layout shape and stride ranks must match")
-        words.extend((rank, size(record.source_offset), size(record.destination_offset)))
-        words.extend(size(extent) for extent in record.logical_shape)
-        for stride in (*record.source_strides, *record.destination_strides):
-            if type(stride) is not int or not INT64_MIN <= stride <= INT64_MAX:
-                raise ValueError("layout strides must fit int64")
-            words.append(stride)
-    return np.asarray(words, dtype=np.int64)
+    return _native._stride_encode_layout(records, source_size, output_size)
 
 
 def _reduction_size(value: int) -> int:

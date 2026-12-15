@@ -3,11 +3,13 @@
 from dataclasses import fields
 from itertools import permutations, product
 from math import prod
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tensor0 import _native
 from tensor0._stride._ffi._descriptor import encode_layout, encode_reduction_layout
 from tensor0._stride._layout import AffineRecord
 
@@ -120,11 +122,36 @@ def test_reduction_encoding_retains_real_output_shape_and_axes():
     np.testing.assert_array_equal(layout.view("<u8"), [1, 12, 3, 1, 2, 0, 0, 4, 3, 3, 1, 1, 3, 3, 1, 1, 0])
 
 
+def test_address_encoder_rejects_numpy_integer_offset():
+    record = SimpleNamespace(logical_shape=(2,), source_strides=(1,), source_offset=0,
+                             destination_strides=(1,), destination_offset=np.int64(0))
+    with pytest.raises(ValueError, match="nonnegative int64"):
+        _native._stride_encode_layout((record,), 2, 2)
+
+
+def test_address_encoder_owns_signed_words_across_calls():
+    high = (1 << 63) - 1
+    low = -(1 << 63)
+    # The native encoder accepts mutable sequences, unlike the typed Python wrapper.
+    record = SimpleNamespace(logical_shape=[0], source_strides=[low], source_offset=high,
+                             destination_strides=[high], destination_offset=0)
+    records = [record, AffineRecord((), (), 0, (), 1)]
+    layout = _native._stride_encode_layout(records, high, 2)
+    records.clear()
+    empty = _native._stride_encode_layout(records, 0, 0)
+    assert layout.dtype == np.int64 and layout.flags.c_contiguous
+    np.testing.assert_array_equal(layout, [1, high, 2, 2, 1, high, 0, 0, low, high, 0, 0, 1])
+    np.testing.assert_array_equal(empty, [1, 0, 0, 0])
+
+
 @pytest.mark.parametrize("record,size,message", [
     (AffineRecord((2,), (), 0, (1,), 0), 2, "ranks must match"),
     (AffineRecord((2,), (1,), -1, (1,), 0), 2, "nonnegative int64"),
     (AffineRecord((2,), (1 << 63,), 0, (1,), 0), 2, "strides must fit int64"),
     (AffineRecord((2,), (1,), 0, (1,), 0), 1 << 63, "nonnegative int64"),
+    (AffineRecord((True,), (1,), 0, (1,), 0), 2, "nonnegative int64"),
+    (AffineRecord((2,), (1,), 0, (False,), 0), 2, "strides must fit int64"),
+    (AffineRecord((2,), (-(1 << 63) - 1,), 0, (1,), 0), 2, "strides must fit int64"),
 ])
 def test_address_encoder_rejects_unrepresentable_fields(record, size, message):
     with pytest.raises(ValueError, match=message):

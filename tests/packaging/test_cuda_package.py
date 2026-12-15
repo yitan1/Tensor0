@@ -16,12 +16,15 @@ import pytest
 from tests.stride.support.paths import REPO_ROOT
 
 
+VERSION = "0.4.0.dev0"
+
+
 def test_distribution_versions_and_exact_pairing():
     core = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     addon = tomllib.loads((REPO_ROOT / "crates/tensor0-cuda12/pyproject.toml").read_text())
     cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())
     version = core["project"]["version"]
-    assert version == addon["project"]["version"] == "0.3.0"
+    assert version == addon["project"]["version"] == VERSION
     assert cargo["workspace"]["package"]["version"].replace("-dev.", ".dev") == version
     assert f"tensor0=={version}" in addon["project"]["dependencies"]
     assert f"tensor0-cuda12=={version}" in core["project"]["optional-dependencies"]["cuda12"]
@@ -109,7 +112,7 @@ else:
                        for name in names)
         metadata, = (name for name in names if name.endswith(".dist-info/METADATA"))
         text = archive.read(metadata).decode()
-        assert "Requires-Dist: tensor0==0.3.0" in text
+        assert f"Requires-Dist: tensor0=={VERSION}" in text.splitlines()
         assert "License-Expression: MIT AND Apache-2.0" in text
         assert "License-File: LICENSE" in text
         assert f"License-File: {vendor_license}" in text

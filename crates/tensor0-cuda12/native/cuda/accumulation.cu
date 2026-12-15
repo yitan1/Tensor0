@@ -1,3 +1,4 @@
+#include "execute/map.cuh"
 #include "execute/sum.cuh"
 #include "execute/disjoint_sum.cuh"
 #include "arithmetic.cuh"
@@ -30,8 +31,7 @@ bool IsFullWrite(bool outputs_disjoint, uint64_t output_size,
   // rules out overlap between records, so cardinality proves coverage.
   uint64_t owners = 0;
   for (const auto& schedule : schedules) {
-    if (schedule.contributions == 0) continue;
-    if (schedule.contributions != 1 || !layout::CheckedAdd(owners, schedule.owners, &owners)) return false;
+    if (!layout::CheckedAdd(owners, schedule.owners, &owners)) return false;
   }
   return owners == output_size;
 }
@@ -42,10 +42,11 @@ struct AccumulationPreparedState {
 
   AccumulationPreparedState(descriptor::DecodedLayout value, std::vector<uint64_t> sizes,
                             std::vector<Schedule> plans, std::vector<std::size_t> indices,
-                            std::size_t coefficients, std::size_t words, uint64_t scratch_capacity, bool disjoint)
+                            std::size_t coefficients, std::size_t words, uint64_t blocks,
+                            uint64_t scratch_capacity, bool disjoint)
       : decoded(std::move(value)), counts(std::move(sizes)), schedules(std::move(plans)),
         parameters(std::move(indices)), coefficient_count(coefficients), word_count(words),
-        capacity(scratch_capacity), outputs_disjoint(disjoint),
+        map_blocks(blocks), capacity(scratch_capacity), outputs_disjoint(disjoint),
         full_write(IsFullWrite(outputs_disjoint, decoded.output_size, schedules)) {
     accumulation_prepared_created_count.fetch_add(1, std::memory_order_relaxed);
   }
@@ -61,6 +62,7 @@ struct AccumulationPreparedState {
   const std::vector<std::size_t> parameters;
   const std::size_t coefficient_count;
   const std::size_t word_count;
+  const uint64_t map_blocks;
   const uint64_t capacity;
   const bool outputs_disjoint;
   const bool full_write;
@@ -73,7 +75,11 @@ ffi::ErrorOr<std::unique_ptr<AccumulationPreparedState>> InstantiateAccumulation
     ffi::Span<const int64_t> words, ffi::Span<const int64_t> coefficient_records, int64_t outputs_disjoint = 0) {
   std::unique_ptr<AccumulationPreparedState> state;
   const auto error = ContainErrors([&] {
-    auto decoded = descriptor::DecodeAccumulationLayout(words.begin(), words.size());
+    if (outputs_disjoint != 0 && outputs_disjoint != 1) {
+      throw std::invalid_argument("outputs_disjoint must be zero or one");
+    }
+    auto decoded = outputs_disjoint ? descriptor::DecodeLayout(words.begin(), words.size())
+                                    : descriptor::DecodeAccumulationLayout(words.begin(), words.size());
     std::vector<std::size_t> parameters(decoded.records.size(), coefficient_records.size());
     int64_t previous = -1;
     for (std::size_t i = 0; i < coefficient_records.size(); ++i) {
@@ -84,14 +90,16 @@ ffi::ErrorOr<std::unique_ptr<AccumulationPreparedState>> InstantiateAccumulation
       previous = record;
       parameters[record] = i;
     }
-    auto packed = layout::PackOwnerFiber(decoded);
+    auto packed = outputs_disjoint && coefficient_records.size() == 0
+        ? layout::PackOwnerFiber(decoded, 0) : layout::PackOwnerFiber(decoded);
     std::vector<uint64_t> counts;
     counts.reserve(decoded.records.size());
     for (const auto& record : decoded.records) counts.push_back(layout::ElementCount(record));
     const auto capacity = layout::SumScratchCapacity(packed.schedules);
     state = std::make_unique<AccumulationPreparedState>(
         std::move(decoded), std::move(counts), std::move(packed.schedules),
-        std::move(parameters), coefficient_records.size(), packed.words.size(), capacity, outputs_disjoint != 0);
+        std::move(parameters), coefficient_records.size(), packed.words.size(), packed.map_blocks,
+        capacity, outputs_disjoint != 0);
   });
   if (error.failure()) return ffi::Unexpected(error);
   return std::move(state);
@@ -174,10 +182,20 @@ ffi::Error Accumulation(const AccumulationPreparedState* prepared,
         ValidateDisjointBuffers(buffer.data, BufferBytes(buffer.count, sizeof(Raw)), temporary, scratch_bytes);
       });
     }
+    // Prefer the inline record table when it fits. Its cursors also account
+    // for the optional block index used by larger launches.
     if (prepared->outputs_disjoint && sum::ExecuteDisjoint<T, Real>(
             input, output, decoded.source_size, decoded.output_size, prepared->schedules,
             buffers, prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream,
             prepared->full_write)) return;
+    if (prepared->map_blocks != 0) {
+      if (!prepared->full_write && output_bytes != 0)
+        CheckCuda(cudaMemsetAsync(output, 0, output_bytes, stream), "accumulation");
+      LaunchMap(SumFiber<T, Real, Real>{input, output, nullptr, 1, decoded.source_size, decoded.output_size},
+                prepared->counts, prepared->map_blocks, batches, descriptor.typed_data(), stream,
+                "accumulation");
+      return;
+    }
     sum::Execute<T, Real>(input, output, temporary, prepared->capacity,
                           decoded.source_size, decoded.output_size, prepared->schedules, buffers,
                           prepared->parameters, batches, output_bytes, descriptor.typed_data(), stream, "accumulation");
@@ -186,12 +204,12 @@ ffi::Error Accumulation(const AccumulationPreparedState* prepared,
 }  // namespace tensor0::stride::cuda::accumulation
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    Tensor0StrideCudaAccumulationInstantiateV1, tensor0::stride::cuda::accumulation::InstantiateAccumulation,
+    Tensor0StrideCudaAccumulationInstantiateV2, tensor0::stride::cuda::accumulation::InstantiateAccumulation,
     ffi::Ffi::BindInstantiate().Attr<ffi::Span<const int64_t>>("layout")
         .Attr<ffi::Span<const int64_t>>("coefficient_records").Attr<int64_t>("outputs_disjoint"));
 
-extern "C" void* Tensor0StrideCudaAccumulationInstantiateV1Handler() {
-  return reinterpret_cast<void*>(&Tensor0StrideCudaAccumulationInstantiateV1);
+extern "C" void* Tensor0StrideCudaAccumulationInstantiateV2Handler() {
+  return reinterpret_cast<void*>(&Tensor0StrideCudaAccumulationInstantiateV2);
 }
 
 extern "C" void* Tensor0StrideCudaAccumulationPreparedTypeId() {

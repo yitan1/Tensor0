@@ -27,10 +27,10 @@ struct CopyPreparedState {
   static ffi::TypeId id;
 
   CopyPreparedState(descriptor::DecodedLayout value, std::vector<uint64_t> sizes,
-                    std::vector<layout::OwnerFiberSchedule> tasks, std::size_t words,
+                    uint64_t blocks, std::size_t words,
                     bool covers_output)
       : decoded(std::move(value)), counts(std::move(sizes)),
-        schedules(std::move(tasks)), word_count(words), full_coverage(covers_output) {
+        map_blocks(blocks), word_count(words), full_coverage(covers_output) {
     copy_prepared_created_count.fetch_add(1, std::memory_order_relaxed);
   }
   CopyPreparedState(const CopyPreparedState&) = delete;
@@ -41,7 +41,7 @@ struct CopyPreparedState {
 
   const descriptor::DecodedLayout decoded;
   const std::vector<uint64_t> counts;
-  const std::vector<layout::OwnerFiberSchedule> schedules;
+  const uint64_t map_blocks;
   const std::size_t word_count;
   const bool full_coverage;
 };
@@ -63,7 +63,7 @@ ffi::ErrorOr<std::unique_ptr<CopyPreparedState>> InstantiateCopy(
     auto packed = layout::PackOwnerFiber(decoded, 0);
     const bool full_coverage = FullyCoversOutput(decoded);
     state = std::make_unique<CopyPreparedState>(
-        std::move(decoded), std::move(counts), std::move(packed.schedules), packed.words.size(),
+        std::move(decoded), std::move(counts), packed.map_blocks, packed.words.size(),
         full_coverage);
   });
   if (error.failure()) return ffi::Unexpected(error);
@@ -120,7 +120,7 @@ ffi::Error Copy(const CopyPreparedState* prepared, ffi::AnyBuffer source,
         throw std::invalid_argument("CUDA copy logical batch size overflows");
       }
     }
-    ExecuteCopy<Bytes>(input, output, decoded, prepared->schedules, batches, output_bytes,
+    ExecuteCopy<Bytes>(input, output, decoded, prepared->counts, prepared->map_blocks, batches, output_bytes,
                        prepared->full_coverage, descriptor.typed_data(), stream);
   });
 }
@@ -128,11 +128,11 @@ ffi::Error Copy(const CopyPreparedState* prepared, ffi::AnyBuffer source,
 }  // namespace tensor0::stride::cuda
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    Tensor0StrideCudaCopyInstantiateV1, tensor0::stride::cuda::InstantiateCopy,
+    Tensor0StrideCudaCopyInstantiateV2, tensor0::stride::cuda::InstantiateCopy,
     ffi::Ffi::BindInstantiate().Attr<ffi::Span<const int64_t>>("layout"));
 
-extern "C" void* Tensor0StrideCudaCopyInstantiateV1Handler() {
-  return reinterpret_cast<void*>(&Tensor0StrideCudaCopyInstantiateV1);
+extern "C" void* Tensor0StrideCudaCopyInstantiateV2Handler() {
+  return reinterpret_cast<void*>(&Tensor0StrideCudaCopyInstantiateV2);
 }
 
 extern "C" void* Tensor0StrideCudaCopyPreparedTypeId() {

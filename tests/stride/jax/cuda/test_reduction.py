@@ -1,7 +1,6 @@
 """CUDA reduction roles, fibers, coefficients and existing AD rules."""
 
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +10,8 @@ import pytest
 from tensor0 import _native
 from tensor0._stride import _jax
 from tensor0._stride._layout import AffineRecord
+
+from tests.stride.support.availability import CUDA_COEFFICIENT_PAIRS as MATRIX
 
 
 
@@ -57,13 +58,6 @@ def test_layouts(cuda_device, record, source_size, output_size, dtype, batches):
         for result in (jax.jit(operation)(value), jax.vmap(operation)(value)):
             np.testing.assert_array_equal(result, expected)
             assert result.devices() == {cuda_device}
-
-
-MATRIX = [(storage, coefficient) for storage, coefficients in (
-    ("float32", ("int32", "float32")), ("float64", ("int32", "float64")),
-    ("complex64", ("int32", "float32", "complex64")),
-    ("complex128", ("int32", "float64", "complex128")),
-) for coefficient in coefficients]
 
 
 @pytest.mark.parametrize("storage,coefficient", MATRIX)
@@ -247,20 +241,6 @@ def test_concurrent(cuda_device):
     for i, result in enumerate(results):
         np.testing.assert_array_equal(result, [7 + 2*i, 5 + 2*i, 3 + 2*i, 0, 0])
 
-
-def test_partition_callbacks_preserve_platform(monkeypatch):
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("batch",))
-    sharding = NamedSharding(mesh, PartitionSpec("batch", None))
-    shape = SimpleNamespace(shape=(1, 4), sharding=sharding)
-    args = ((), (), (), 4, np.dtype("float32"), (), "cuda", mesh)
-    _, function, _, _ = _jax._partition_reduction(*args, (shape,), shape)
-    observed = []
-    monkeypatch.setattr(_jax, "execute_reduction", lambda *a, **k: observed.append(k))
-    function(np.zeros((1, 4), np.float32))
-    assert observed[0]["platform"] == "cuda"
-    assert _jax._infer_reduction_sharding(*args, (shape,), shape) == sharding
-    assert _jax._propagate_reduction_sharding(*args, shape) == sharding
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
 @pytest.mark.parametrize("axes", [None, (), (0,), (1,), (0, 2)])

@@ -195,6 +195,10 @@ FermionParityU1SU2Irrep: SectorSpec
 
 
 def native_version() -> str: ...
+def _stride_encode_layout(
+    records: Sequence[object], source_size: int, output_size: int,
+) -> NDArray[np.int64]: ...
+
 def _stride_prepare_layout(operation: str, words: Sequence[int]) -> tuple[int, ...]:
     """Validate and canonically sort/fuse a V1 semantic layout.
 

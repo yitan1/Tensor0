@@ -106,7 +106,7 @@ ffi::Error Dot(const DotPreparedState* prepared,
     const auto descriptor_bytes = BufferBytes(prepared->word_count, sizeof(int64_t));
     auto* output = reinterpret_cast<T*>(result->untyped_data());
     auto* temporary = reinterpret_cast<T*>(scratch->untyped_data());
-    for (const auto target : {std::pair<void*, uint64_t>{output, output_bytes}, {temporary, scratch_bytes}}) {
+    for (const auto target : {std::pair{output, output_bytes}, std::pair{temporary, scratch_bytes}}) {
       ValidateDisjointBuffers(left.untyped_data(), left_bytes, target.first, target.second);
       ValidateDisjointBuffers(right.untyped_data(), right_bytes, target.first, target.second);
       ValidateDisjointBuffers(descriptor.typed_data(), descriptor_bytes, target.first, target.second);

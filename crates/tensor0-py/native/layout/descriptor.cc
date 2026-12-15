@@ -240,6 +240,10 @@ OwnerFiberLayout Pack(const std::vector<Record>& records,
   OwnerFiberLayout packed{{1, static_cast<int64_t>(source_size),
                            static_cast<int64_t>(output_size), static_cast<int64_t>(records.size())}, {}};
   packed.schedules.reserve(records.size());
+  // Multi-record Copy/Update: one (exclusive block end, record cursor) per
+  // record after the header. Index one batch so runtime batch counts can vary.
+  const bool indexed = (operation == 0 || operation == 1) && records.size() > 1;
+  if (indexed) packed.words.resize(4 + 2 * records.size());
   for (std::size_t i = 0; i < records.size(); ++i) {
     const auto& record = records[i];
     const auto rank = record.shape.size();
@@ -256,6 +260,11 @@ OwnerFiberLayout Pack(const std::vector<Record>& records,
     if (!empty || operation == 4) {
       for (const auto axis : map) owners *= record.shape[axis];
       for (const auto axis : fiber) contributions *= record.shape[axis];
+    }
+    if (indexed) {
+      packed.map_blocks += MapBlocks(owners);
+      packed.words[4 + 2 * i] = static_cast<int64_t>(packed.map_blocks);
+      packed.words[5 + 2 * i] = static_cast<int64_t>(packed.words.size());
     }
     packed.schedules.push_back({owners, contributions, packed.words.size()});
     packed.words.insert(packed.words.end(), {static_cast<int64_t>(map.size()),

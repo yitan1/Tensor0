@@ -30,7 +30,7 @@ def lowering_case(operation):
     output = jax.core.ShapedArray((3,), dtype) if operation == "dot" else storage
     context = Context(avals, (output,))
     operands = tuple(object() for _ in avals)
-    kwargs = {"layout": (1, 6, 6, 1, 1, 0, 0, 1, 1, 1)}
+    kwargs: dict[str, tuple[int, ...] | int | np.dtype] = {"layout": (1, 6, 6, 1, 1, 0, 0, 1, 1, 1)}
     if operation == "dot":
         kwargs.update(conjugate_left=True, dtype=dtype)
     elif operation != "update":
@@ -206,13 +206,44 @@ def test_reduction_lowering_real_bridge_canonicalizes_host_and_device(monkeypatc
     assert captured["context"].avals_in[1].dtype == np.dtype("int64")
 
 
+@pytest.mark.parametrize("disjoint,weighted,indexed", [
+    (True, False, True), (False, False, False), (True, True, False),
+])
+def test_accumulation_map_index_requires_disjoint_unit_terms(monkeypatch, disjoint, weighted, indexed):
+    context, operands, kwargs = lowering_case("accumulation")
+    layout = (1, 6, 6, 2, 0, 0, 1, 0, 2, 3)
+    kwargs.update(layout=layout, coefficient_records=(0, 1) if weighted else ())
+    if not weighted:
+        context = context.replace(avals_in=context.avals_in[:1])
+        operands = operands[:1]
+    pack = _native._stride_pack_owner_fiber
+    _, captured, _, _ = capture_lowering(monkeypatch, "accumulation", actual_bridge=True)
+    _calls._cuda_accumulation_lowering(context, *operands, **kwargs, outputs_disjoint=disjoint)
+    expected = pack("copy" if indexed else "accumulation", layout)
+    np.testing.assert_array_equal(captured["constant"], expected)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_disjoint_accumulation_rejects_fibers_before_emitting_ir(monkeypatch, weighted):
+    context, operands, kwargs = lowering_case("accumulation")
+    kwargs.update(layout=(1, 6, 6, 2, 0, 0, 0, 1, 1, 1, 3, 1, 0),
+                  coefficient_records=(0, 1) if weighted else ())
+    if not weighted:
+        context = context.replace(avals_in=context.avals_in[:1])
+        operands = operands[:1]
+    events, _, _, _ = capture_lowering(monkeypatch, "accumulation", actual_bridge=True)
+    with pytest.raises(ValueError, match="injective"):
+        _calls._cuda_accumulation_lowering(context, *operands, **kwargs, outputs_disjoint=True)
+    assert events == ["target", "prepare"]
+
+
 def test_accumulation_lowering_real_bridge_packs_device_view(monkeypatch):
     context, operands, kwargs = lowering_case("accumulation")
     kwargs["layout"] = (1, 6, 8, 1, 2, 0, 1, 2, 3, 3, 1, 0, 1)
     native_pack = _native._stride_pack_owner_fiber
     events, captured, metadata, _ = capture_lowering(monkeypatch, "accumulation", actual_bridge=True)
     with jax.enable_x64(False):
-        _calls._cuda_accumulation_lowering(context, *operands, **kwargs)
+        _calls._cuda_accumulation_lowering(context, *operands, **kwargs, outputs_disjoint=False)
     assert events == ["target", "prepare", "pack", "constant", "capacity", "ffi", "lower"]
     semantic = captured["attributes"]["layout"]
     np.testing.assert_array_equal(captured["constant"], native_pack("accumulation", semantic.tolist()))

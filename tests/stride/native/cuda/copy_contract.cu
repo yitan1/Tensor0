@@ -341,13 +341,14 @@ void GraphReplay() {
   Cuda(cudaGraphDestroy(graph));
 }
 
-void GridFallback() {
+void LargeGrid() {
   constexpr int64_t owners = 32768 * 256;
-  // Two records each need 32768 blocks; the combined grid exceeds 65535.
+  // Two records each need 32768 blocks in the same indexed grid.
   const std::vector<int64_t> words{1, 1, 2 * owners, 2,
       1, 0, 0, owners, 0, 1, 1, 0, owners, owners, 0, 1};
   auto state = Prepare(words);
   const auto packed = layout::PackOwnerFiber(descriptor::DecodeLayout(words.data(), words.size()), 0);
+  Require(state->map_blocks == 65536, "incorrect combined Copy grid");
   float *source = nullptr, *result = nullptr;
   int64_t* metadata = nullptr;
   cudaStream_t stream = nullptr;
@@ -375,7 +376,7 @@ void GridFallback() {
   Cuda(cudaMemcpy(observed.data(), result, observed.size() * sizeof(float), cudaMemcpyDeviceToHost));
   Require(std::all_of(observed.begin(), observed.end(),
                       [value](float item) { return item == value; }),
-          "grid fallback output mismatch");
+          "large grid output mismatch");
   Cuda(cudaFree(metadata)); Cuda(cudaFree(result)); Cuda(cudaFree(source));
   Cuda(cudaStreamDestroy(stream));
 }
@@ -428,7 +429,7 @@ int main(int argc, char** argv) {
     Rejections();
     StreamAndStateLifetime();
     GraphReplay();
-    if (argc > 1 && std::strcmp(argv[1], "--fallback") == 0) GridFallback();
+    if (argc > 1 && std::strcmp(argv[1], "--large-grid") == 0) LargeGrid();
     Require(Tensor0StrideCudaCopyPreparedCreatedCount() - created ==
             Tensor0StrideCudaCopyPreparedDestroyedCount() - destroyed,
             "Copy prepared state leaked");

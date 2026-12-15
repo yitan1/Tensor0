@@ -196,6 +196,21 @@ def test_prepare_recomputes_locality_after_singleton_removal(operation):
     assert _native._stride_prepare_layout(operation, words) == canonical
     assert _native._stride_prepare_layout(operation, canonical) == canonical
 
+
+@pytest.mark.parametrize("operation", ("copy", "update"))
+def test_map_index_preserves_empty_and_scalar_records(operation):
+    words = (1, 258, 258, 3,
+             1, 0, 0, 257, 1, 1,
+             1, 1, 1, 0, 1, 1,
+             0, 257, 257)
+    packed = _native._stride_pack_owner_fiber(operation, words)
+    # Exclusive block ends repeat for empty records; cursors are absolute.
+    assert packed[:10] == (1, 258, 258, 3, 2, 10, 2, 17, 3, 24)
+    assert packed[10:17] == (1, 0, 0, 0, 257, 1, 1)
+    assert packed[17:24] == (1, 0, 1, 1, 0, 1, 1)
+    assert packed[24:] == (0, 0, 257, 257)
+
+
 @pytest.mark.parametrize("operation", OPERATIONS)
 def test_owner_fiber_packer_is_a_separate_mechanical_device_encoding(operation):
     address = (1, 12, 8, 1, 2, 4, 1, 2, 3, 3, -1, 3, 1)

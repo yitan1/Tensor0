@@ -167,7 +167,7 @@ void Rejections() {
     h.words.insert(h.words.end(), {1, 0, 8, 1, 1, 1, 1, 0});
     h.Upload(); h.RejectStatic("address exceeds");
   }
-  for (const std::vector<int64_t> indices : {std::vector<int64_t>{-1}, {1}, {0, 0}}) {
+  for (const auto& indices : std::vector<std::vector<int64_t>>{{-1}, {1}, {0, 0}}) {
     Harness h; h.indices = indices; h.Upload(); h.RejectStatic("record indices");
   }
   for (bool trailing : {false, true}) {

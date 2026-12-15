@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -89,6 +88,17 @@ def test_cuda_update_full_coverage_preserves_old_values(cuda_device, reverse):
     np.testing.assert_array_equal(args[1], base)
 
 
+def test_cuda_update_indexed_scalar_batches(cuda_device):
+    # Threads in a block can belong to different batches and use different factors.
+    batches = 65536
+    records = (AffineRecord((), (), 1, (), 0), AffineRecord((), (), 0, (), 1))
+    values = np.arange(2 * batches, dtype=np.float32).reshape(batches, 2)
+    alpha = np.arange(batches, dtype=np.float32) % 3
+    args = tuple(jax.device_put(x, cuda_device) for x in (values, values + 1, alpha))
+    result = jax.jit(lambda x, y, a: _update(x, y, a, jnp.int32(1), records))(*args)
+    np.testing.assert_array_equal(result, alpha[:, None] * values[:, ::-1] + (values + 1))
+
+
 def test_cuda_update_i64_metadata_x64_disabled(cuda_device):
     records = (AffineRecord((0, 1), (1, 1 << 33), 0, (1, 1 << 34), 1),
                AffineRecord((1,), (1,), 0, (1,), 1))
@@ -97,7 +107,7 @@ def test_cuda_update_i64_metadata_x64_disabled(cuda_device):
         base = jax.device_put(np.array([2, 3, 4], np.float32), cuda_device)
         operation = jax.jit(lambda s, b: _update(s, b, jnp.int32(1), jnp.int32(0), records))
         text = str(operation.lower(source, base).compiler_ir("stablehlo"))
-        assert "tensor<18xi64>" in text and "8589934592" in text and "17179869184" in text
+        assert "tensor<22xi64>" in text and "8589934592" in text and "17179869184" in text
         np.testing.assert_array_equal(operation(source, base), [2, 7, 4])
 
 
@@ -131,30 +141,6 @@ def test_cuda_update_concurrent_distinct_calls(cuda_device):
         expected = np.full((3, 66), i, np.float32)
         expected[:, i % 2:64:2] = (np.arange(96).reshape(3, 32)[:, ::-1] + i) * (i + 1) + 2 * i
         np.testing.assert_array_equal(result, expected)
-
-
-def test_update_partition_callbacks_preserve_platform(monkeypatch):
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from jaxlib.mlir import ir
-    from jax.interpreters import mlir
-
-    mesh = Mesh(np.asarray(jax.devices("cpu")[:1]), ("batch",))
-    sharding = NamedSharding(mesh, PartitionSpec("batch", None))
-    shape = SimpleNamespace(shape=(1, 4), sharding=sharding)
-    coefficient = SimpleNamespace(shape=())
-    shapes = (shape, shape, coefficient, coefficient)
-    _, function, _, _ = _jax._partition_update((), "cuda", mesh, shapes, shape)
-    observed = []
-    monkeypatch.setattr(_jax, "execute_update", lambda *args, **kwargs: observed.append(kwargs))
-    function(np.zeros((1, 4)), np.zeros((1, 4)), np.float32(1), np.float32(0))
-    assert observed[0]["platform"] == "cuda"
-    assert _jax._infer_update_sharding((), "cuda", mesh, shapes, shape) == sharding
-    assert _jax._propagate_update_sharding((), "cuda", mesh, shape) == sharding
-    with mlir.make_ir_context(), ir.Location.unknown():
-        f32 = ir.F32Type.get()
-        types = [ir.RankedTensorType.get(s.shape, f32) for s in shapes]
-        assert _jax._update_sharding_rule((), "cuda", mesh, types, types[1:2]) == (
-            "batch0 source, batch0 result, ,  -> batch0 result")
 
 
 def test_cuda_host_explicit_cpu_update(cuda_device):

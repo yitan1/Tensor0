@@ -29,10 +29,10 @@ struct UpdatePreparedState {
   static ffi::TypeId id;
 
   UpdatePreparedState(descriptor::DecodedLayout value, std::vector<uint64_t> sizes,
-                      std::vector<bool> identities, std::vector<layout::OwnerFiberSchedule> tasks,
+                      std::vector<bool> identities, uint64_t blocks,
                       std::size_t words, bool covers_output)
       : decoded(std::move(value)), counts(std::move(sizes)),
-        identity(std::move(identities)), schedules(std::move(tasks)), word_count(words),
+        identity(std::move(identities)), map_blocks(blocks), word_count(words),
         full_coverage(covers_output) {
     update_prepared_created_count.fetch_add(1, std::memory_order_relaxed);
   }
@@ -45,7 +45,7 @@ struct UpdatePreparedState {
   const descriptor::DecodedLayout decoded;
   const std::vector<uint64_t> counts;
   const std::vector<bool> identity;
-  const std::vector<layout::OwnerFiberSchedule> schedules;
+  const uint64_t map_blocks;
   const std::size_t word_count;
   const bool full_coverage;
 };
@@ -72,7 +72,7 @@ ffi::ErrorOr<std::unique_ptr<UpdatePreparedState>> InstantiateUpdate(
     const bool full_coverage = FullyCoversOutput(decoded);
     state = std::make_unique<UpdatePreparedState>(
         std::move(decoded), std::move(counts), std::move(identity),
-        std::move(packed.schedules), packed.words.size(), full_coverage);
+        packed.map_blocks, packed.words.size(), full_coverage);
   });
   if (error.failure()) return ffi::Unexpected(error);
   return std::move(state);
@@ -164,7 +164,7 @@ ffi::Error Update(const UpdatePreparedState* prepared, ffi::AnyBuffer source,
     Execute<T, Real>(input, old, output,
         {alpha.untyped_data(), alpha.element_type(), alpha_count},
         {beta.untyped_data(), beta.element_type(), beta_count},
-        decoded, prepared->schedules, batches, output_bytes, prepared->full_coverage,
+        decoded, prepared->counts, prepared->map_blocks, batches, output_bytes, prepared->full_coverage,
         descriptor.typed_data(), stream);
   });
 }
@@ -172,11 +172,11 @@ ffi::Error Update(const UpdatePreparedState* prepared, ffi::AnyBuffer source,
 }  // namespace tensor0::stride::cuda::update
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    Tensor0StrideCudaUpdateInstantiateV1, tensor0::stride::cuda::update::InstantiateUpdate,
+    Tensor0StrideCudaUpdateInstantiateV2, tensor0::stride::cuda::update::InstantiateUpdate,
     ffi::Ffi::BindInstantiate().Attr<ffi::Span<const int64_t>>("layout"));
 
-extern "C" void* Tensor0StrideCudaUpdateInstantiateV1Handler() {
-  return reinterpret_cast<void*>(&Tensor0StrideCudaUpdateInstantiateV1);
+extern "C" void* Tensor0StrideCudaUpdateInstantiateV2Handler() {
+  return reinterpret_cast<void*>(&Tensor0StrideCudaUpdateInstantiateV2);
 }
 
 extern "C" void* Tensor0StrideCudaUpdatePreparedTypeId() {

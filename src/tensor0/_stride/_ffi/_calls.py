@@ -159,11 +159,12 @@ def execute_accumulation(
 ) -> Array:
     """Fresh address sum with independent output owners and zero-stride fibers.
 
-    Coefficients and writeback follow execute_reduction. Native clears the whole
-    output once and sums records in order. Cross-record overlap is legal; within
+    Coefficients and writeback follow execute_reduction. Each sum starts at
+    positive zero in record order. Cross-record overlap is legal; within
     each record, nonzero destination-stride map axes must pass the injectivity
     check. Internal producers may set outputs_disjoint only for injective maps
-    with mutually disjoint destination address sets. It affects scheduling only, not arithmetic.
+    with mutually disjoint destination address sets. CPU execution can omit
+    prefill for complete disjoint maps without changing the arithmetic.
     This raw FFI call has no AD rule and no old-backend fallback.
     """
     return _execute_reduction(
@@ -276,8 +277,11 @@ def _cuda_accumulation_abstract(source, *coefficients, layout, output_size, dtyp
 def _cuda_accumulation_lowering(context, source, *coefficients, layout, output_size, dtype, coefficient_records, outputs_disjoint=False):
     target = cuda_accumulation_target(context.avals_in[0].dtype, dtype,
                                       *(value.dtype for value in context.avals_in[1:]))
-    words = np.asarray(_native._stride_prepare_layout("accumulation", layout), dtype=np.int64)
-    packed = np.asarray(_native._stride_pack_owner_fiber("accumulation", words.tolist()), dtype=np.int64)
+    # Disjoint sums have Copy's injectivity requirement, not its arithmetic.
+    geometry = "copy" if outputs_disjoint else "accumulation"
+    words = np.asarray(_native._stride_prepare_layout(geometry, layout), dtype=np.int64)
+    packing = "accumulation" if coefficient_records else geometry
+    packed = np.asarray(_native._stride_pack_owner_fiber(packing, words.tolist()), dtype=np.int64)
     metadata = mlir.ir_constant(packed)
     capacity = _native._stride_sum_scratch_capacity("accumulation", words.tolist())
     batches = context.avals_in[0].shape[0]
