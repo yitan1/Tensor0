@@ -1390,6 +1390,20 @@ def test_contract_final_layout_preserves_narrow_product_before_recoupling(dtype)
         left = TensorMap(left.space, left.storage.data * jnp.asarray(scale, dtype=dtype))
         expected = permute(left @ right, ((2, 3), (0, 1)))
         result = contract((left, "a,b,x"), (right, "x,c,d"), output="c,d;a,b")
+        direct = tensorcontract(
+            left, right, axes=((2,), (0,)), output=(((1, 1), (1, 2)), ((0, 0), (0, 1))),
+        )
+        third = _tensor(hom((factor.dual(), factor.dual()), (bond,)))
+        sequential = contract((left @ right, "a,b,c,d"), (third, "a,b,y"), output="c,d;y")
+        network = contract(
+            (left, "a,b,x"), (right, "x,c,d"), (third, "a,b,y"),
+            output="c,d;y", order=["x", "a", "b"],
+        )
+    assert network.space == sequential.space
+    assert_allclose(network.storage.data, sequential.storage.data)
+    assert direct.space == expected.space
+    assert direct.dtype == expected.dtype
+    assert_allclose(direct.storage.data, expected.storage.data)
     assert result.space == expected.space
     assert result.dtype == expected.dtype
     assert_allclose(result.storage.data, expected.storage.data)

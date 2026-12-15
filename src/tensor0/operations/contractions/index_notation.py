@@ -4,13 +4,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import TypeAlias, cast
 
-import jax.numpy as jnp
-
 from ... import _native
 from ...tensor.storage import _require_unbatched_storage
 from ...tensor.tensor_map import TensorMap
 from ..transforms import permute
-from .primitives import _BOSONIC_LAYOUT_SECTORS, tensorcontract, tensortrace
+from .primitives import _can_plan_layout, tensorcontract, tensortrace
 
 _Label: TypeAlias = str | int
 _LabelGroups: TypeAlias = tuple[tuple[_Label, ...], tuple[_Label, ...]]
@@ -173,9 +171,7 @@ def _contract_network(
     # Trivial uses dense contraction; fermionic braiding/twists keep the
     # established orientation rather than assuming ordinary interchange.
     parent: dict[_LeafIds, tuple[_LeafIds, bool]] = {}
-    plan_layouts = bool(steps) and (
-        operands[0].tensor.space.sector_spec in _BOSONIC_LAYOUT_SECTORS
-    )
+    plan_layouts = bool(steps) and all(_can_plan_layout(operand.tensor) for operand in operands)
     if plan_layouts:
         for left_ids, right_ids in steps:
             parent[left_ids] = (right_ids, True)
@@ -219,11 +215,7 @@ def _contract_network(
             if contracted:
                 remaining = tuple(label for label in flat if label not in sibling_labels)
                 target = (remaining, contracted) if is_left else (contracted, remaining)
-        elif plan_layouts and any(output_labels) and all(
-            operand.tensor.dtype in (jnp.float32, jnp.float64, jnp.complex64, jnp.complex128)
-            for operand in operands
-        ):
-            # Moving a tree transform before matmul can promote narrow inputs.
+        elif plan_layouts and any(output_labels):
             target = output_labels
         active_values[merged_ids] = _contract_values(left, right, target)
 

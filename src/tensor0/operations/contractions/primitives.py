@@ -34,6 +34,15 @@ _BOSONIC_LAYOUT_SECTORS = (
     _native.U1SU2Irrep,
 )
 
+
+def _can_plan_layout(tensor: TensorMap) -> bool:
+    # Moving non-Abelian recoupling before matmul can promote narrow operands.
+    spec = tensor.space.sector_spec
+    if spec in (_native.SU2Irrep, _native.U1SU2Irrep):
+        return jnp.result_type(tensor.dtype, jnp.float32) == tensor.dtype
+    return spec in _BOSONIC_LAYOUT_SECTORS
+
+
 AxisRef: TypeAlias = tuple[int, int]
 OutputRefs: TypeAlias = tuple[tuple[AxisRef, ...], tuple[AxisRef, ...]]
 TraceAxes: TypeAlias = tuple[tuple[int, ...], tuple[int, ...]]
@@ -387,7 +396,7 @@ def tensorcontract(
         (mapped_left_axes, mapped_right_axes),
         (mapped_open_left, mapped_open_right),
         output_permutation,
-        symmetric_boson,
+        allow_reversal=_can_plan_layout(left) and _can_plan_layout(right),
     )
     if plan.reversed_operands:
         left, right = right, left
