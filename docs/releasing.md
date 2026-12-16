@@ -1,12 +1,28 @@
 # Release and artifact acceptance
 
-## 0.4.0 candidate (unreleased)
+## Current release: 0.4.0
 
-The checkout targets 0.4.0 for both distributions. The CUDA initialization
-ABI changed; build and validate the core and companion from the same commit.
-The 0.3.0 results below are historical evidence, not candidate acceptance.
+**0.4.0 was published on 2026-12-16 UTC**:
+[Core on PyPI](https://pypi.org/project/tensor0/0.4.0/) ·
+[CUDA companion on PyPI](https://pypi.org/project/tensor0-cuda12/0.4.0/) ·
+[GitHub Release v0.4.0](https://github.com/yitan1/Tensor0/releases/tag/v0.4.0).
+The immutable tag identifies commit `7b915ad1fe472e69199f366f342deff4ea5ffd8d`.
+The CUDA initialization ABI changed; upgrade both packages together.
 
-## Current release
+- [CI](https://github.com/yitan1/Tensor0/actions/runs/49694402862) and
+  [CPU artifacts](https://github.com/yitan1/Tensor0/actions/runs/49694416364)
+  passed for ordinary CPython 3.12–3.15 on Linux x86_64 and macOS 15 ARM64.
+- [CUDA build](https://github.com/yitan1/Tensor0/actions/runs/49702580559)
+  passed all four ABI checks. The installed Linux CPython 3.12 core passed
+  7,642 tests with 924 skips before adding the companion. The unchanged core
+  and companion passed 850 primitive tests (10 allowed CPU-only skips),
+  18 boundary tests and 72 TensorMap tests on an A100.
+- [Publication](https://github.com/yitan1/Tensor0/actions/runs/49709205223)
+  used the original artifacts without rebuilding. All eleven files downloaded
+  from PyPI matched the accepted bytes. A fresh CPython 3.12 CPU installation
+  passed dependency and operation smoke checks.
+
+## Historical 0.3.0 release
 
 **0.3.0 was published on 2026-10-14 UTC**:
 [Core on PyPI](https://pypi.org/project/tensor0/0.3.0/) ·
@@ -66,7 +82,7 @@ Do not tag or publish merely to exercise packaging.
 The checklist below uses the current exact JAX/JAXLIB **0.11.2** runtime,
 Python **>=3.12**, ordinary CPython **3.12–3.15**, daily Linux endpoints
 **3.12/3.15**, and all eight Linux/macOS release wheels. Free-threaded Python
-is unsupported. Completed 0.3.0 gates do not validate later artifacts; future
+is unsupported. Completed 0.4.0 gates do not validate later artifacts; future
 releases require fresh evidence while CUDA retains its experimental scope.
 
 ## Candidate preparation
@@ -88,11 +104,11 @@ releases require fresh evidence while CUDA retains its experimental scope.
 ## Build and inspect distributions
 
 The [artifact workflow](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/artifacts.yml)
-is an artifact-only validation route, not PyPI publishing. The current **0.3.0**
+is an artifact-only validation route, not PyPI publishing. The current **0.4.0**
 wheel matrix is ordinary CPython **3.12–3.15** on both Linux x86_64 CPU
 (manylinux_2_28, glibc >=2.28) and macOS **15+ ARM64 CPU**
 (`macosx_15_0_arm64`, not universal2); free-threaded builds are excluded.
-Hosted macOS 15 acceptance passed for **0.3.0**, separately from historical
+Hosted macOS 15 acceptance passed for **0.4.0**, separately from historical
 0.2.0.
 Verify this matrix anew for each release. Wheels must be built from the extracted
 sdist, inspected and tested in isolated installed environments. Consult the
@@ -254,8 +270,8 @@ Retain those run results and exact-pair GPU evidence separately. Duplicate core
 files in the CUDA artifact are acceptance conveniences, not a second publishing
 input; publish the original verified CPU bytes only once.
 
-The published 0.3.0 distributions use precise pairing pins; Cargo also uses
-version `0.3.0`. Historical 0.2.0 uses its own exact pairing pins. Historical CPU
+The published 0.4.0 distributions use precise pairing pins; Cargo also uses
+version `0.4.0`. Historical 0.2.0 uses its own exact pairing pins. Historical CPU
 0.1.0 and its immutable artifacts remain untouched.
 The extra selects the addon and GPU JAX automatically. For future candidates,
 version selection alone is not publication approval, and earlier combined-wheel
@@ -295,7 +311,7 @@ legal clearance. Publishing requires separate maintainer approval for both proje
 ## Publish only after approval
 
 The publisher handles a **unified two-project release**, not a CPU-only mode.
-Version 0.3.0 has been published for both Python projects; future releases must
+Version 0.4.0 has been published for both Python projects; future releases must
 complete candidate verification, exact-pair acceptance and explicit maintainer
 approval before dispatch. The literal stable
 `vX.Y.Z` tag must match Python, Cargo and addon source versions at the candidate
@@ -317,7 +333,7 @@ does not reserve the name. The action can upload both projects using the same
 workflow/environment identity only when **both** publishers are configured.
 No API mutation or credential provisioning is performed by the verifier.
 
-Both Trusted Publishers are configured for the published 0.3.0 pair. The GitHub
+Both Trusted Publishers are configured for the published 0.4.0 pair. The GitHub
 `pypi` environment restricts deployments to `main`; it currently has **no required
 reviewers**, so there is no second GitHub environment approval after dispatch.
 Explicit maintainer approval before dispatch remains release policy. A required
