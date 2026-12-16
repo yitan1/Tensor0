@@ -3,8 +3,10 @@
 Tensor0 is an experimental symmetric tensor library with Rust-backed structural
 metadata and JAX-backed tensor storage.
 
-Use this documentation for the current checkout. The public API is still
-evolving, and Tensor0 is not yet a production-ready tensor-network framework.
+This documentation covers the **unreleased 0.4.0 candidate**. Some features,
+including configurable SVD algorithms and TensorMap pickling, are not in the
+published version. The public API is still evolving, and Tensor0 is not yet
+a production-ready tensor-network framework.
 [Tensor0 0.3.0 is available on PyPI](https://pypi.org/project/tensor0/0.3.0/),
 published on 2026-10-14 UTC. Install with `pip install tensor0==0.3.0` in a virtual
 environment; supported prebuilt wheels require no Rust or C++ compiler.

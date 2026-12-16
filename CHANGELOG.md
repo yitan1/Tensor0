@@ -4,6 +4,53 @@ User-facing changes are recorded here. Before 1.0, patch releases preserve the
 documented public API; breaking changes require a minor release and migration
 notes. See [Support and compatibility](docs/support.md).
 
+## 0.4.0 — Unreleased candidate
+
+### Upgrade from 0.3.0
+
+- Upgrade the core and optional CUDA 12 companion together. The CUDA initialization
+  ABI changed: neither half of the 0.3.0 pair works with the other half of 0.4.0.
+  For source builds, rebuild both from the same revision. Python >=3.12 and
+  JAX/JAXLIB 0.11.2 are unchanged. CUDA remains experimental.
+- Use JAX arrays for numerical block reads from `SectorVector`. Convert NumPy input
+  with `jax.numpy.asarray` before construction. Metadata queries do not read storage.
+- Supply finite, nonnegative rank and truncation tolerances. U(1) twice-charges
+  and intermediate labels must have a representable dual; the minimum signed
+  64-bit integer is not a valid charge. Invalid fusion trees and overflowing
+  space dimensions are now rejected rather than used to construct layouts.
+
+### Added
+
+- Save and restore ordinary unbatched `TensorMap` values with Python pickle.
+  Load only trusted files. Enable JAX x64 before loading 64-bit values;
+  device placement and sharding are not serialized.
+- Select the SVD algorithm with a keyword argument or use `matrix_svd` directly.
+  Compact and truncated SVD also accept a callable for individual matrix blocks.
+  See the [usage guide](docs/usage.md) for supported algorithms and backends.
+
+### Fixes
+
+- Preserve scalar and empty-result dtypes in adjoints, contractions and traces.
+  Accumulate half-precision traces and weighted inner products in float32.
+  Keep narrow non-Abelian contraction arithmetic independent of layout planning.
+- Correct quantum-dimension weighting and truncation at numerical boundaries.
+  Complete missing one-sided sectors in full SVD and promote integer and
+  boolean inputs before decomposition.
+- Preserve repeated-read gradients and promote low-precision pullback products
+  before they can overflow. Respect the compilation platform in partitioned
+  stride operations. Fix CPU asynchronous execution lifetimes.
+
+### Execution changes
+
+- Batch compatible sector products, factorizations and tree transformations.
+  Scale rows or columns directly when composing with a diagonal map.
+  Untruncated `svd_trunc` no longer reads singular values back to the host.
+- Reuse prepared CPU records and group compatible CUDA operations across
+  disjoint records. These changes do not expand the supported CUDA dtypes.
+- Batching can reduce compilation and dispatch overhead, but some small QR
+  factorizations and large SU(2) permutations can run slower on multithreaded
+  CPUs. GPU matrix precision remains caller-controlled; see [CUDA](docs/cuda.md).
+
 ## 0.3.0 — 2026-10-14
 
 Available on [PyPI](https://pypi.org/project/tensor0/0.3.0/), with the optional

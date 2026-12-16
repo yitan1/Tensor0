@@ -1,5 +1,11 @@
 # Release and artifact acceptance
 
+## 0.4.0 candidate (unreleased)
+
+The checkout targets 0.4.0 for both distributions. The CUDA initialization
+ABI changed; build and validate the core and companion from the same commit.
+The 0.3.0 results below are historical evidence, not candidate acceptance.
+
 ## Current release
 
 **0.3.0 was published on 2026-10-14 UTC**:

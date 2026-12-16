@@ -93,8 +93,9 @@ re-sync dependencies and rerun `maturin develop` after the change. Check runtime
 versions and installed import origins with the smoke check below.
 
 For CUDA development, rebuild the companion from matching source with the
-same actual version as the core and 0.11.2 FFI headers; do not pair a 0.2.0
-addon with this checkout. The published 0.3.0 pair passed exact-byte CPU/GPU
+same version as the core and 0.11.2 FFI headers. The **0.4.0 candidate**
+changes the CUDA initialization ABI. Do not mix a 0.3.0 core or companion
+with a 0.4.0 build. The published 0.3.0 pair passed exact-byte CPU/GPU
 acceptance; source rebuilds require their own validation. The published command
 below installs that released pair.
 

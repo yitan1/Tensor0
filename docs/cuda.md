@@ -108,9 +108,9 @@ Output holes are cleared once before the first launch, and zero
 coefficients still skip source reads. This does not expand dtype, layout or AD
 support.
 
-The candidate Python package and rebuilt CUDA companion must be used together;
-neither is compatible with the other half of the published 0.3.0 pair. Release
-requires a coordinated core/companion version update; see
+The **0.4.0 candidate** uses a new CUDA initialization ABI. The core and
+companion must both be 0.4.0; neither is compatible with the other half of
+the published 0.3.0 pair. The candidate requires its own
 [release acceptance](releasing.md).
 
 Parallel fibers use an XLA-owned internal partial buffer, not a native per-call
