@@ -247,7 +247,9 @@ def _apply_generic_reference(
             ).reshape(-1)
             for index in source_indices
         )
-        destination_rows = transform @ jnp.stack(source_rows, axis=0)
+        destination_rows = jnp.matmul(
+            transform, jnp.stack(source_rows, axis=0), precision=jax.lax.Precision.HIGHEST,
+        )
 
         for row, destination_index in enumerate(destination_indices):
             block = destination_rows[row, :].reshape(source_sizes)
@@ -526,6 +528,34 @@ def test_bucketed_recoupling_matches_reference_and_roundtrips(sector, dimensions
     assert "unique_indices = true" in hlo
     dots = hlo.count("stablehlo.dot_general")
     assert 0 < dots < sum(g.transform.shape != (1, 1) for g in transformer.generic_data)
+
+
+@pytest.mark.skipif(not native_available(), reason="native CPU stride is unavailable")
+def test_grouped_recoupling_precision_respects_explicit_policy():
+    factor = space(SU2Irrep, {0: 4, 1: 2})
+    target = hom((factor,) * 3, (factor,) * 3)
+    permutation = ((0, 4, 2), (3, 1, 5))
+    source = jnp.sin(_data_for(target).astype(jnp.float32))
+
+    def forward(data):
+        return permute(TensorMap(target, data), permutation).storage.data
+
+    @jax.jit
+    def run(data):
+        result, pullback = jax.vjp(forward, data)
+        return result, pullback(result)[0]
+
+    for policy, expected in ((None, "HIGHEST"), ("default", "DEFAULT"), ("high", "HIGH")):
+        with jax.default_matmul_precision(policy):
+            hlo = run.lower(source).as_text()
+            dots = [line for line in hlo.splitlines() if "stablehlo.dot_general" in line]
+            assert dots and all(f"precision = [{expected}, {expected}]" in line for line in dots)
+
+    with jax.default_matmul_precision(None):
+        result, _ = run(source)
+        destination = target.permute(*permutation)
+        restored = permute(TensorMap(destination, result), permutation)
+        assert_allclose(restored.storage.data, source)
 
 
 @pytest.mark.skipif(not native_available(), reason="native CPU stride is unavailable")

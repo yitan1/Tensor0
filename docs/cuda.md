@@ -204,11 +204,12 @@ the CPU comparisons. This is a representative acceptance matrix, **not support
 for every sector, shape, contraction topology or AD composition**.
 
 All positive cases below use **`jax.default_matmul_precision("highest")`**.
-Tensor0 does not set this option for users. JAX's default GPU matrix-product
-precision can produce larger errors, including in complex64 composition and
-batched SU2 recoupling; pure-JAX matrix multiplication reproduces this behavior
-without native stride execution. Choose the precision policy appropriate to your
-application rather than assuming GPU default matmul has storage-precision accuracy:
+Tensor0 does not set a global precision policy. In the **unreleased 0.4.1
+candidate**, grouped fusion-tree recoupling uses `HIGHEST` locally when no
+policy is set. Explicit policies, including
+`"default"`, apply to that product too. Reduced-precision GPU matrix products
+can increase errors in complex64 composition and batched SU2 recoupling even
+without native stride execution. To request high precision for both:
 
 ```python
 with jax.enable_x64(False), jax.default_matmul_precision("highest"):

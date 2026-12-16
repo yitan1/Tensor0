@@ -3,6 +3,7 @@
 Tensor0 is developed from a source checkout with Python, Rust, uv, maturin, and
 pytest.
 
+Source builds from this checkout target **0.4.1 (unreleased)** for both packages.
 The current release is **0.4.0**, requiring Python **>=3.12** and exact
 JAX/JAXLIB **0.11.2**, with PyO3 and Rust `numpy` **0.29**. Core source builds
 use maturin **>=1.15.0,<2**; validation tooling is fixed to **1.15.0**. Ordinary
@@ -254,7 +255,7 @@ is `crates/tensor0-cuda12`, using standard setuptools and a std-only Rust builde
 uv build --sdist crates/tensor0-cuda12 --out-dir /tmp/addon-dist
 # Extract the sdist outside the checkout, then build that extracted project:
 CUDA_HOME=/usr/local/cuda TENSOR0_CUDA_ARCH=sm_80 \
-    uv build --wheel /absolute/extracted/tensor0_cuda12-0.4.0 --out-dir /tmp/addon-dist
+    uv build --wheel /absolute/extracted/tensor0_cuda12-0.4.1 --out-dir /tmp/addon-dist
 ```
 
 Build dependencies are provisioned in isolation. The sdist copies canonical CUDA

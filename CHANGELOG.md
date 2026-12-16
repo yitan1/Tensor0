@@ -4,6 +4,18 @@ User-facing changes are recorded here. Before 1.0, patch releases preserve the
 documented public API; breaking changes require a minor release and migration
 notes. See [Support and compatibility](docs/support.md).
 
+## 0.4.1 — Unreleased candidate
+
+The optional CUDA companion must match the core at 0.4.1. Python and JAX
+requirements are unchanged.
+
+### Fixed
+
+- Reduce round-trip and gradient errors in grouped fusion-tree recoupling by
+  using `HIGHEST` when JAX matmul precision is unset. Explicit policies still
+  apply, including `jax.default_matmul_precision("default")`. Ordinary matrix
+  products in contractions are unchanged.
+
 ## 0.4.0 — 2026-12-16
 
 Available on [PyPI](https://pypi.org/project/tensor0/0.4.0/), with the optional

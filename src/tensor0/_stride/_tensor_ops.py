@@ -315,6 +315,8 @@ def _strided_grouped_transform(
         packed = copy_p.bind(source, records=tuple(pack_records), output_size=pack_offset,
                              dtype=result_dtype, sources_disjoint=pack_disjoint)
     batch_shape = packed.shape[:-1]
+    # Avoid reduced-precision drift in basis changes unless the caller chose a policy.
+    precision = jax.lax.Precision.HIGHEST if jax.default_matmul_precision.value is None else None
     pieces = []
     start = 0
     for (rows, cols, size), entries in buckets.items():
@@ -323,7 +325,8 @@ def _strided_grouped_transform(
         source_rows = packed[..., start:stop].reshape((*batch_shape, count, cols, size))
         # Stack static native matrices before tracing, not as separate JAX constants.
         matrices = jnp.asarray(np.stack([entry.transform for entry in entries]), dtype=result_dtype)
-        pieces.append((matrices @ source_rows).reshape((*batch_shape, count * rows * size)))
+        product = jnp.matmul(matrices, source_rows, precision=precision)
+        pieces.append(product.reshape((*batch_shape, count * rows * size)))
         start = stop
     arena = jnp.concatenate(pieces, axis=-1) if pieces else jnp.zeros((*batch_shape, 0), dtype=result_dtype)
     if result is not None:

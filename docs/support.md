@@ -50,6 +50,12 @@ require native stride. Native FFI operations appear as `stablehlo.custom_call` i
 there is no separate pure-StableHLO stride backend.
 
 JAX x64 and matmul precision settings affect dtypes and numerical accuracy.
+In the **unreleased 0.4.1 candidate**, when JAX matmul precision is unset,
+grouped fusion-tree recoupling uses
+`HIGHEST` to limit round-trip error. An explicit JAX precision policy, including
+`jax.default_matmul_precision("default")`, takes precedence. This local choice
+does not set the precision of ordinary matrix products in contractions.
+
 Numerical acceptance uses operation-appropriate tolerances, not general bitwise
 agreement across devices, compiler versions or worker counts. See the
 [contraction numerical contract](contractions.md#single-tensor-trace),

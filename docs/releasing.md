@@ -1,5 +1,10 @@
 # Release and artifact acceptance
 
+## Unreleased candidate: 0.4.1
+
+The core, CUDA companion and Cargo workspace target 0.4.1. Verify new artifacts
+for both distributions before publication. The results below apply only to 0.4.0.
+
 ## Current release: 0.4.0
 
 **0.4.0 was published on 2026-12-16 UTC**:
