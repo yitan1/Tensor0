@@ -217,10 +217,25 @@ def network(left, middle, right):
     )
 ```
 
-Changing only storage values reuses the same static structure. Changing a
-HomSpace or a closed-over label/output/order specification creates a different
-specialization. Differentiation flows through storage arrays; operation
-metadata is not differentiable.
+Define the jitted function once and reuse it across iterations. Changing only
+storage values reuses the specialization when shapes and dtypes stay the same.
+Changing a `TensorMap` argument's `HomSpace` triggers a new specialization.
+
+JAX reads closed-over labels, output groups and contraction order at trace time.
+Reassigning them later does not invalidate a cached trace. If these choices vary,
+pass them as hashable static arguments instead:
+
+```python
+def reorder(value, labels, output):
+    return contract(idx(value, labels), output=output)
+
+
+reorder_jit = jax.jit(reorder, static_argnames=("labels", "output"))
+```
+
+For example, switching `output` from `("a", "b")` to `("b", "a")` selects a
+different specialization. Differentiation flows through storage arrays;
+operation metadata is not differentiable.
 
 ## Current Boundaries
 
