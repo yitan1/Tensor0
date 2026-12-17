@@ -393,7 +393,8 @@ uv run pyright src examples benchmarks
 Daily Linux CPU CI targets the build, full tests and examples on CPython **3.12
 and 3.15** with a freshly built extension when code, tests, build configuration
 or any unrecognized path changes. Rust workspace and standalone C++ contracts
-run once on 3.12. Release wheel validation targets every ordinary CPython
+run once in a separate Python 3.12 job, in parallel with both endpoints.
+Release wheel validation targets every ordinary CPython
 3.12–3.15 wheel on both CPU platforms.
 Each selected matrix job must pass; configuration alone is not verification.
 The source, examples and benchmarks type check runs on Python 3.12 and is blocking. The default
@@ -407,7 +408,7 @@ API types or disable diagnostic rules to accommodate negative tests.
 
 The CI workflow starts for every PR and push to `main`, without workflow-level
 path exclusions that could leave required checks pending. Its lightweight
-classifier skips the native CPU matrix and Pyright only when every changed path
+classifier skips the CPU matrix, native contracts and Pyright only when every changed path
 is under `docs/` or is `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CITATION.cff`, or
 `mkdocs.yml`. Mixed changes and unknown paths require full CPU verification.
 Only PR runs share a cancellation group. Pushes and manual runs have independent
@@ -416,7 +417,7 @@ Push classification uses the entire event's before/after range; PR classificatio
 uses the event's base/head commits. Renames include both paths. Missing diff
 history or an empty diff conservatively requires CPU verification.
 
-A manual **CI** dispatch always runs both CPU endpoints and blocking Pyright,
+A manual **CI** dispatch always runs both CPU endpoints, native contracts and blocking Pyright,
 including for a documentation-only commit. The stable **CI result** job runs
 after classification and the selected jobs: it accepts a legitimate docs-only
 skip or requires all selected CPU/typing jobs to succeed. Classification errors,
@@ -430,7 +431,7 @@ Documentation remains a separate strict, no-native-build check for all PRs and
 with a narrower companion-only check for pushes. Release artifacts, final CUDA
 candidates, publication and standalone macOS validation remain manual-only.
 A light green documentation-only CI run is **not release verification**: release
-acceptance still requires successful actual CPU endpoint and blocking Pyright
+acceptance still requires successful CPU endpoint, native contract and blocking Pyright
 jobs at the exact candidate SHA, from a full push or manual CI run on own `main`.
 These trigger changes apply only to future commits, not frozen candidate evidence.
 

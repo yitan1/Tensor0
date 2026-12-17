@@ -19,9 +19,12 @@ def test_daily_linux_endpoints_and_single_platform_contracts():
     assert 'python: ["3.12", "3.15"]' in job
     assert 'assert native_available()' in job
     assert 'sys.version_info.releaselevel == "final"' in job
+    native = workflow.split('  native:\n')[1].split('  test:\n')[0]
+    assert 'name: Linux native contracts (Python 3.12)' in native
+    assert 'python-version: "3.12"' in native
+    assert 'matrix:' not in native and 'maturin develop' not in native
     for command in ('cargo test --workspace', f'pytest {CPP}'):
-        step, = (step for step in job.split('      - name:') if command in step)
-        assert "if: matrix.python == '3.12'" in step
+        assert command in native and workflow.count(command) == 1
     assert f'pytest tests -q -ra --ignore={CPP}' in job
     assert job.count('--ignore=') == 1  # Build/packaging checks stay on both ABIs.
     typecheck = workflow.split('  typecheck:\n')[1]
@@ -162,18 +165,21 @@ def test_release_host_fetch_reuses_shared_sdist_lock_before_offline_fixtures():
     ('success', 'false', 'success', 'skipped', False),
 ])
 @pytest.mark.parametrize('maintenance', ['success', 'failure', 'cancelled', 'skipped'])
-def test_ci_result_fails_closed(tmp_path, classification, run_cpu, tests, typing, ok, maintenance):
+@pytest.mark.parametrize('native', ['success', 'failure', 'cancelled', 'skipped'])
+def test_ci_result_fails_closed(tmp_path, classification, run_cpu, tests, typing, ok, maintenance, native):
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     gate = workflow.split('  result:\n')[1]
     assert 'if: always()' in gate
-    assert 'needs: [changes, maintenance, test, typecheck]' in gate
+    assert 'needs: [changes, maintenance, native, test, typecheck]' in gate
+    assert 'NATIVE_RESULT: ${{ needs.native.result }}' in gate
     script = textwrap.dedent(gate.split('        run: |\n')[1])
     env = dict(os.environ, MAINTENANCE_RESULT=maintenance,
                CHANGES_RESULT=classification, RUN_CPU=run_cpu,
-               TEST_RESULT=tests, TYPECHECK_RESULT=typing,
+               NATIVE_RESULT=native, TEST_RESULT=tests, TYPECHECK_RESULT=typing,
                GITHUB_STEP_SUMMARY=str(tmp_path / 'summary'))
     result = subprocess.run(['bash', '-e', '-c', script], env=env, capture_output=True)
-    assert (result.returncode == 0) is (ok and maintenance == 'success')
+    expected_native = 'success' if run_cpu == 'true' else 'skipped'
+    assert (result.returncode == 0) is (ok and maintenance == 'success' and native == expected_native)
 
 
 def test_only_pr_runs_share_a_cancellation_group():
@@ -190,7 +196,7 @@ def test_workflow_keeps_required_check_triggers_and_conditional_heavy_jobs():
     for event in ('pull_request', 'push', 'workflow_dispatch'):
         assert f'  {event}:' in triggers
     assert 'fetch-depth: 0' in workflow
-    for name in ('test', 'typecheck'):
+    for name in ('native', 'test', 'typecheck'):
         job = re.split(r'\n  \S', workflow.split(f'  {name}:\n')[1])[0]
         assert 'needs: changes' in job
         assert "if: needs.changes.outputs.run_cpu == 'true'" in job

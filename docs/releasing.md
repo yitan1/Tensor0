@@ -443,7 +443,7 @@ runner or remote driver modification is added.
   and same-commit CUDA `cuda-build.yml`. Record both run IDs. Path-filtered PR
   CUDA artifacts are not release candidates.
 - [ ] Confirm same-commit successful full push or manual CPU CI on own `main`
-  for Python 3.12 and 3.15 and the blocking
+  for Python 3.12 and 3.15, `Linux native contracts (Python 3.12)` and the blocking
   `Public-package Pyright (Python 3.12)` job. Advisory typing is not
   a substitute. The candidate commit must be an ancestor of `main`.
 - [ ] Verify the immutable stable tag and all three source versions agree.

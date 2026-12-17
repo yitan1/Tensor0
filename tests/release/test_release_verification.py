@@ -401,7 +401,8 @@ def provenance(monkeypatch):
                  for platform in ('manylinux_2_28 x86_64', 'macOS 15 ARM64 CPU')]
     records = {'1': [dict(name=n, conclusion='success') for n in cpu_jobs], '2': [dict(name=n, conclusion='success') for n in cuda_jobs],
                '3': [dict(name=f'Linux x86_64 / Python {v}', conclusion='success') for v in ('3.12', '3.15')]
-                    + [dict(name='Public-package Pyright (Python 3.12)', conclusion='success')]}
+                    + [dict(name='Linux native contracts (Python 3.12)', conclusion='success'),
+                       dict(name='Public-package Pyright (Python 3.12)', conclusion='success')]}
     def api(path):
         if '/jobs?' in path:
             return {'jobs': records[path.split('/runs/')[1].split('/')[0]]}
@@ -456,11 +457,12 @@ def test_provenance_rejections(provenance, change):
         release.verify_provenance(REPO, '1', '2', tag)
 
 
-@pytest.mark.parametrize('version', ['3.12', '3.15'])
-@pytest.mark.parametrize('problem', ['missing', 'failure', 'skipped'])
-def test_required_ci_endpoints(provenance, version, problem):
+@pytest.mark.parametrize('name', [
+    'Linux x86_64 / Python 3.12', 'Linux x86_64 / Python 3.15', 'Linux native contracts (Python 3.12)',
+])
+@pytest.mark.parametrize('problem', ['missing', 'failure', 'skipped', 'cancelled'])
+def test_required_ci_jobs(provenance, name, problem):
     _, jobs = provenance
-    name = f'Linux x86_64 / Python {version}'
     if problem == 'missing':
         jobs['3'][:] = [job for job in jobs['3'] if job['name'] != name]
     else:

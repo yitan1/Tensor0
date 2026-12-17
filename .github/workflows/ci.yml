@@ -45,6 +45,27 @@ jobs:
         id: scope
         run: python3 .github/scripts/ci_changes.py
 
+  native:
+    name: Linux native contracts (Python 3.12)
+    needs: changes
+    if: needs.changes.outputs.run_cpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          version: "0.13.0"
+          python-version: "3.12"
+          enable-cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install contract test dependencies without building Tensor0
+        run: uv sync --group dev --no-install-project
+      - name: Rust workspace tests
+        run: uv run --no-sync cargo test --workspace
+      - name: Standalone native C++ contracts
+        run: uv run --no-sync pytest tests/stride/native/cpp/test_contracts.py -q -ra
+
   test:
     name: Linux x86_64 / Python ${{ matrix.python }}
     needs: changes
@@ -72,12 +93,6 @@ jobs:
         run: uv run --no-sync maturin develop
       - name: Require the pinned native CPU FFI backend
         run: uv run --no-sync python -c 'from tests.stride.support.availability import native_available; assert native_available()'
-      - name: Rust workspace tests (once on Linux)
-        if: matrix.python == '3.12'
-        run: cargo test --workspace
-      - name: Standalone native C++ contracts (once on Linux)
-        if: matrix.python == '3.12'
-        run: uv run --no-sync pytest tests/stride/native/cpp/test_contracts.py -q -ra
       - name: Full Python tests (including ABI-dependent build checks)
         run: uv run --no-sync pytest tests -q -ra --ignore=tests/stride/native/cpp/test_contracts.py
       - name: Run public examples
@@ -137,7 +152,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [changes, maintenance, test, typecheck]
+    needs: [changes, maintenance, native, test, typecheck]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -146,6 +161,7 @@ jobs:
           MAINTENANCE_RESULT: ${{ needs.maintenance.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUN_CPU: ${{ needs.changes.outputs.run_cpu }}
+          NATIVE_RESULT: ${{ needs.native.result }}
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
         run: |
@@ -157,10 +173,10 @@ jobs:
             echo 'Change classification failed or was cancelled.'
             exit 1
           fi
-          if [ "$RUN_CPU" = false ] && [ "$TEST_RESULT" = skipped ] && [ "$TYPECHECK_RESULT" = skipped ]; then
-            echo 'Documentation-only: CPU tests and Pyright were not run.' >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$RUN_CPU" = true ] && [ "$TEST_RESULT" = success ] && [ "$TYPECHECK_RESULT" = success ]; then
-            echo 'Both CPU endpoints and blocking public Pyright passed.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RUN_CPU" = false ] && [ "$NATIVE_RESULT" = skipped ] && [ "$TEST_RESULT" = skipped ] && [ "$TYPECHECK_RESULT" = skipped ]; then
+            echo 'Documentation-only: CPU tests, native contracts and Pyright were not run.' >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$RUN_CPU" = true ] && [ "$NATIVE_RESULT" = success ] && [ "$TEST_RESULT" = success ] && [ "$TYPECHECK_RESULT" = success ]; then
+            echo 'Native contracts, both CPU endpoints and blocking public Pyright passed.' >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'Required CPU verification failed, was cancelled, or unexpectedly skipped.'
             exit 1

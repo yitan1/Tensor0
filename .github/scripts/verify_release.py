@@ -94,6 +94,7 @@ def verify_provenance(repository, cpu_id, cuda_id, tag):
                  | {f'Exact CPU candidate + same addon / Python {v} (no GPU)'
                     for v in ('3.12', '3.13', '3.14', '3.15')})
     required = {f'Linux x86_64 / Python {v}' for v in ('3.12', '3.15')}
+    required.add('Linux native contracts (Python 3.12)')
     required.add('Public-package Pyright (Python 3.12)')
     workflow = api(f'repos/{repository}/actions/workflows/ci.yml')
     checks = api(f'repos/{repository}/actions/workflows/ci.yml/runs?branch=main&status=success&head_sha={sha}&per_page=100')
@@ -110,7 +111,7 @@ def verify_provenance(repository, cpu_id, cuda_id, tag):
             except ValueError:
                 continue
     else:
-        raise ValueError('No exact-commit CPU matrix and blocking public Pyright CI')
+        raise ValueError('No exact-commit CI with native contracts, CPU matrix and blocking public Pyright')
     return sha
 
 
