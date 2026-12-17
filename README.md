@@ -20,10 +20,8 @@ JAX handles numerical storage and automatic differentiation.
 ## Installation
 
 Install the latest published version from PyPI in a virtual environment.
-This checkout targets **0.4.1 (unreleased)**. The installation instructions
-below refer to the published **0.4.0** pair.
-
-Tensor0 0.4.0 requires Python **>=3.12** and exact JAX/JAXLIB **0.11.2**.
+[Tensor0 0.4.1](https://pypi.org/project/tensor0/0.4.1/) requires Python **>=3.12**
+and exact JAX/JAXLIB **0.11.2**.
 
 ```bash
 # CPU

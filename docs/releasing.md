@@ -1,11 +1,26 @@
 # Release and artifact acceptance
 
-## Unreleased candidate: 0.4.1
+## Current release: 0.4.1
 
-The core, CUDA companion and Cargo workspace target 0.4.1. Verify new artifacts
-for both distributions before publication. The results below apply only to 0.4.0.
+**0.4.1 was published on 2026-12-17 UTC**:
+[Core on PyPI](https://pypi.org/project/tensor0/0.4.1/) ·
+[CUDA companion on PyPI](https://pypi.org/project/tensor0-cuda12/0.4.1/) ·
+[GitHub Release v0.4.1](https://github.com/yitan1/Tensor0/releases/tag/v0.4.1).
+The immutable tag identifies commit `2b6c3b87c39c564df04780d79ad9d53e20f84b6a`.
 
-## Current release: 0.4.0
+- [CI](https://github.com/yitan1/Tensor0/actions/runs/49795799656) and
+  [CPU artifacts](https://github.com/yitan1/Tensor0/actions/runs/49801394697)
+  passed for ordinary CPython 3.12–3.15 on Linux x86_64 and macOS 15 ARM64.
+- [CUDA build](https://github.com/yitan1/Tensor0/actions/runs/49946920183)
+  passed all four ABI checks. The installed Linux CPython 3.12 core passed
+  7,643 tests with 924 skips. Adding the companion left the core unchanged.
+  On an A100, 850 primitive tests passed (10 CPU-only skips), along with
+  18 boundary tests and 72 TensorMap tests.
+- [Publication](https://github.com/yitan1/Tensor0/actions/runs/49960661040)
+  reused the verified artifacts. All eleven PyPI hashes matched. The Linux
+  CPython 3.12 core and companion downloads matched the accepted bytes.
+
+## Historical 0.4.0 release
 
 **0.4.0 was published on 2026-12-16 UTC**:
 [Core on PyPI](https://pypi.org/project/tensor0/0.4.0/) ·
@@ -87,7 +102,7 @@ Do not tag or publish merely to exercise packaging.
 The checklist below uses the current exact JAX/JAXLIB **0.11.2** runtime,
 Python **>=3.12**, ordinary CPython **3.12–3.15**, daily Linux endpoints
 **3.12/3.15**, and all eight Linux/macOS release wheels. Free-threaded Python
-is unsupported. Completed 0.4.0 gates do not validate later artifacts; future
+is unsupported. Completed 0.4.1 gates do not validate later artifacts; future
 releases require fresh evidence while CUDA retains its experimental scope.
 
 ## Candidate preparation
@@ -109,11 +124,11 @@ releases require fresh evidence while CUDA retains its experimental scope.
 ## Build and inspect distributions
 
 The [artifact workflow](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/artifacts.yml)
-is an artifact-only validation route, not PyPI publishing. The current **0.4.0**
+is an artifact-only validation route, not PyPI publishing. The current **0.4.1**
 wheel matrix is ordinary CPython **3.12–3.15** on both Linux x86_64 CPU
 (manylinux_2_28, glibc >=2.28) and macOS **15+ ARM64 CPU**
 (`macosx_15_0_arm64`, not universal2); free-threaded builds are excluded.
-Hosted macOS 15 acceptance passed for **0.4.0**, separately from historical
+Hosted macOS 15 acceptance passed for **0.4.1**, separately from historical
 0.2.0.
 Verify this matrix anew for each release. Wheels must be built from the extracted
 sdist, inspected and tested in isolated installed environments. Consult the
@@ -275,8 +290,8 @@ Retain those run results and exact-pair GPU evidence separately. Duplicate core
 files in the CUDA artifact are acceptance conveniences, not a second publishing
 input; publish the original verified CPU bytes only once.
 
-The published 0.4.0 distributions use precise pairing pins; Cargo also uses
-version `0.4.0`. Historical 0.2.0 uses its own exact pairing pins. Historical CPU
+The published 0.4.1 distributions use precise pairing pins; Cargo also uses
+version `0.4.1`. Historical 0.2.0 uses its own exact pairing pins. Historical CPU
 0.1.0 and its immutable artifacts remain untouched.
 The extra selects the addon and GPU JAX automatically. For future candidates,
 version selection alone is not publication approval, and earlier combined-wheel
@@ -316,7 +331,7 @@ legal clearance. Publishing requires separate maintainer approval for both proje
 ## Publish only after approval
 
 The publisher handles a **unified two-project release**, not a CPU-only mode.
-Version 0.4.0 has been published for both Python projects; future releases must
+Version 0.4.1 has been published for both Python projects; future releases must
 complete candidate verification, exact-pair acceptance and explicit maintainer
 approval before dispatch. The literal stable
 `vX.Y.Z` tag must match Python, Cargo and addon source versions at the candidate
@@ -338,7 +353,7 @@ does not reserve the name. The action can upload both projects using the same
 workflow/environment identity only when **both** publishers are configured.
 No API mutation or credential provisioning is performed by the verifier.
 
-Both Trusted Publishers are configured for the published 0.4.0 pair. The GitHub
+Both Trusted Publishers are configured for the published 0.4.1 pair. The GitHub
 `pypi` environment restricts deployments to `main`; it currently has **no required
 reviewers**, so there is no second GitHub environment approval after dispatch.
 Explicit maintainer approval before dispatch remains release policy. A required
@@ -350,10 +365,11 @@ external configuration.
 
 ### Manual evidence transport and review
 
-Use the existing release for the intended immutable stable tag, preferably still
-**draft**, to attach one manually prepared asset named `cuda-acceptance.tar.gz`.
-A published release for the same tag is also allowed; changing its publication
-status does not waive any gate. Do not supply an arbitrary external URL. Run the
+Attach one manually prepared asset named `cuda-acceptance.tar.gz` to the GitHub
+release for the immutable stable tag. You can prepare it as a draft, but publish
+the GitHub release before dispatching the PyPI workflow. The verifier looks up
+the release by tag, which can return HTTP 404 for a draft. Confirm that the tag
+lookup returns the intended release and asset. Do not supply an external URL. Run the
 production [installed-wheel acceptance](cuda.md#manual-installed-wheel-acceptance)
 on the clean candidate commit with the exact build-info and **Linux** CPython 3.12 pair:
 first CPU-only smoke before installing the addon, then GPU acceptance in the

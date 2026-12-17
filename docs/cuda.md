@@ -5,7 +5,7 @@ Accumulation, Dot and Reduction through XLA FFI. CPU-only builds remain the defa
 CUDA toolkit or CUDA runtime. See [development.md](development.md) for source-build
 switches. This is a correctness-oriented backend, not a performance recommendation.
 
-Release **0.4.0** requires exact JAX/JAXLIB **0.11.2** and Python **>=3.12**,
+Release **0.4.1** requires exact JAX/JAXLIB **0.11.2** and Python **>=3.12**,
 with validated ordinary CPython **3.12–3.15** wheels. All four CUDA ABI jobs and
 exact-pair A100 (`sm_80`) acceptance passed, with accepted core bytes unchanged.
 CUDA 12 retains the existing bounded experimental scope below. Source rebuilds
@@ -108,7 +108,7 @@ Output holes are cleared once before the first launch, and zero
 coefficients still skip source reads. This does not expand dtype, layout or AD
 support.
 
-Version **0.4.0** uses a new CUDA initialization ABI. Upgrade the core and
+Version **0.4.0** introduced a new CUDA initialization ABI. Upgrade the core and
 companion together; neither is compatible with the other half of the 0.3.0
 pair. See [release acceptance](releasing.md).
 
@@ -195,7 +195,7 @@ CUDA Graphs.
 ## Tested high-level TensorMap subset
 
 The public-API tests in `tests/tensor/test_cuda_integration.py` ran on an A100
-with JAX/JAXLIB 0.11.2 for published 0.4.0 acceptance (**72 passed**).
+with JAX/JAXLIB 0.11.2 for published 0.4.1 acceptance (**72 passed**).
 Historical 0.2.0 acceptance used JAX/JAXLIB 0.10.1. They compare explicit
 CPU and CUDA placements, check returned arrays' device residency and dtypes,
 and inspect CUDA native targets for
@@ -204,10 +204,9 @@ the CPU comparisons. This is a representative acceptance matrix, **not support
 for every sector, shape, contraction topology or AD composition**.
 
 All positive cases below use **`jax.default_matmul_precision("highest")`**.
-Tensor0 does not set a global precision policy. In the **unreleased 0.4.1
-candidate**, grouped fusion-tree recoupling uses `HIGHEST` locally when no
-policy is set. Explicit policies, including
-`"default"`, apply to that product too. Reduced-precision GPU matrix products
+Tensor0 does not set a global precision policy. Since 0.4.1, grouped fusion-tree
+recoupling uses `HIGHEST` locally when no policy is set. Explicit policies,
+including `"default"`, apply to that product too. Reduced-precision GPU matrix products
 can increase errors in complex64 composition and batched SU2 recoupling even
 without native stride execution. To request high precision for both:
 
@@ -273,8 +272,8 @@ Compilation platform determines the CPU or CUDA target, including through custom
 partitioning. The unified core always contains CPU execution and the dynamic
 loader. Installing matching `tensor0-cuda12` enables CUDA without rebuilding or
 replacing the core. The published `tensor0[cuda12]` extra pins
-`tensor0-cuda12==0.4.0` and `jax[cuda12]==0.11.2`; both distributions are available
-on PyPI as version `0.4.0`. Published CPU 0.1.0 does not support this discovery contract.
+`tensor0-cuda12==0.4.1` and `jax[cuda12]==0.11.2`; both distributions are available
+on PyPI as version `0.4.1`. Published CPU 0.1.0 does not support this discovery contract.
 
 The addon contains only the C-ABI `tensor0_cuda12/_stride_cuda.so` backend and
 the root MIT license, with external `nvidia-cuda-runtime-cu12>=12.9.79,<13`. Distribution
@@ -283,12 +282,12 @@ before CDLL. Presence probes do not load libraries or query devices. Missing
 addon retains CPU-only registration/statistics; wrong versions or missing ELF,
 runtime, and resident cudart conflicts fail explicitly when registration is
 requested. CPU operations do not need CUDA. Driver/GPU and GPU JAX are needed
-only for execution. Release 0.4.0 requires exact JAX/JAXLIB and vendored headers
+only for execution. Release 0.4.1 requires exact JAX/JAXLIB and vendored headers
 0.11.2. Historical 0.2.0 requires JAX/JAXLIB and headers 0.10.1; do not mix
 binaries or runtime pins between these releases.
 
-This published split remains experimental. The original 0.4.0 core/addon pair
-passed production CPU regression (**7,642 passed, 924 skipped**) and bounded
+This published split remains experimental. The original 0.4.1 core/addon pair
+passed production CPU regression (**7,643 passed, 924 skipped**) and bounded
 A100 (`sm_80`) acceptance with runtime 12.9.79: **850 primitive tests passed**
 with **10 allowed CPU-only skips**, plus **18 boundary** and **72 TensorMap**
 tests. All published distribution hashes match the accepted artifacts, and
@@ -442,7 +441,7 @@ universal toolkit compatibility is implied by the optional build.
 
 ### Manual installed-wheel acceptance
 
-CUDA remains experimental. The released 0.4.0 pair passed this procedure;
+CUDA remains experimental. The released 0.4.1 pair passed this procedure;
 future candidates and source rebuilds require fresh exact-byte evidence. The core is built with maturin;
 the independent setuptools addon initially uses a raw **py3-none-linux_x86_64** tag, targeting
 `sm_80` by default; the candidate route repairs it to **manylinux_2_28_x86_64**.

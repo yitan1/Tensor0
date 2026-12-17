@@ -4,7 +4,11 @@ User-facing changes are recorded here. Before 1.0, patch releases preserve the
 documented public API; breaking changes require a minor release and migration
 notes. See [Support and compatibility](docs/support.md).
 
-## 0.4.1 — Unreleased candidate
+## 0.4.1 — 2026-12-17
+
+Available on [PyPI](https://pypi.org/project/tensor0/0.4.1/), with the optional
+[tensor0-cuda12 companion](https://pypi.org/project/tensor0-cuda12/0.4.1/).
+See the [GitHub release](https://github.com/yitan1/Tensor0/releases/tag/v0.4.1).
 
 The optional CUDA companion must match the core at 0.4.1. Python and JAX
 requirements are unchanged.
