@@ -412,8 +412,12 @@ against their wheel bytes, and records `cuda_binary_sha256` for the addon. CPU
 and GPU reports must retain the same environment prefix, interpreter and native
 core origin; installing the addon must not substitute a second virtual environment.
 The GPU suites must be exactly the three production paths, each once, with zero
-exit status, nonzero passes and no failures/errors. Only the two production
-CPU-only skip reasons are allowed; XML and report statistics must agree.
+exit status, unique JUnit case IDs and no failures/errors. Both the acceptance
+runner and the release verifier enforce the reviewed 0.4.1 minimum pass counts
+in `MIN_PASSES`, by primitive module and by boundary or TensorMap test function.
+Additional cases are allowed. Review coverage before lowering a minimum or
+renaming a required group. Only the two production CPU-only skip reasons are
+allowed; skips do not count toward coverage. XML and report statistics must agree.
 
 These manually supplied reports are **not cryptographic execution attestation**.
 An accepted flag and a pinned hash cannot prove that a human did not fabricate a
@@ -462,6 +466,14 @@ download and the Trusted Publishing action. Reports and verification hashes
 are saved separately as `verified-release-evidence-<sha>` (14-day CI retention);
 they are never sent to PyPI. Distribution staging has 7-day CI retention. Keep
 the pinned release asset and durable acceptance records beyond CI expiry.
+
+After a successful upload, a separate read-only job compares both PyPI file
+lists and SHA-256 values against `verification.json`. It retries missing files
+and transient index errors, checks both Linux CPython 3.12 wheel downloads,
+runs the CPU smoke test in a fresh environment and resolves the CUDA extra
+without installing it. This is not a GPU test. If this job fails, the files
+may already be public. Inspect PyPI and rerun **only the failed check**, not
+the publication job.
 
 ### Partial upload and retries
 

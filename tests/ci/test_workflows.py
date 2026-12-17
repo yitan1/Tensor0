@@ -72,6 +72,21 @@ def test_wheel_smoke_requires_final_python_and_direct_tensor_map_vmap():
     assert 'jax.jit(jax.vmap(lambda a: a @ a))(batched_symmetric)' in smoke
 
 
+def test_post_publish_is_read_only_and_uses_the_same_verified_manifest():
+    workflow = (ROOT / '.github/workflows/publish.yml').read_text()
+    before, check = workflow.split('\n  post-publish:\n')
+    assert 'needs: [verify, publish]' in check
+    assert 'id-token: write' not in check and 'environment:' not in check
+    assert 'gh-action-pypi-publish' not in check and 'always()' not in check
+    assert 'sha: ${{ steps.provenance.outputs.sha }}' in before
+    assert 'name: verified-release-evidence-${{ steps.provenance.outputs.sha }}' in before
+    assert 'name: verified-release-evidence-${{ needs.verify.outputs.sha }}' in check
+    assert 'check_pypi.py evidence/verification.json' in check
+    assert 'pip download --no-deps' in check and 'sha256sum --check' in check
+    assert 'wheel_smoke.py' in check and 'uv pip compile --no-cache --no-build' in check
+    assert 'tensor0-cuda12==$version' in check and 'jax-cuda12-plugin==' in check
+
+
 def test_release_maturin_tool_is_pinned():
     artifacts = (ROOT / '.github/workflows/artifacts.yml').read_text()
     cuda = (ROOT / '.github/workflows/cuda-build.yml').read_text()
@@ -146,6 +161,13 @@ def test_ci_result_fails_closed(tmp_path, classification, run_cpu, tests, typing
                GITHUB_STEP_SUMMARY=str(tmp_path / 'summary'))
     result = subprocess.run(['bash', '-e', '-c', script], env=env, capture_output=True)
     assert (result.returncode == 0) is (ok and maintenance == 'success')
+
+
+def test_only_pr_runs_share_a_cancellation_group():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    concurrency = workflow.split('\nconcurrency:\n')[1].split('\nenv:\n')[0]
+    assert "group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}" in concurrency
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in concurrency
 
 
 def test_workflow_keeps_required_check_triggers_and_conditional_heavy_jobs():

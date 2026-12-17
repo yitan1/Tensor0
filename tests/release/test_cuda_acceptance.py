@@ -63,15 +63,36 @@ def test_wheel_binding_rejects(wheel_info, change):
     ('<testcase><failure/></testcase>', 0, False),
     ('<testcase><error/></testcase>', 0, False),
     ('<testcase><skipped type="pytest.skip" message="requires CPU-only extension"/></testcase>', 0, False),
-    ('<testcase/><testcase><skipped type="pytest.skip" message="requires CPU-only extension"/></testcase>', 0, True),
-    ('<testcase/><testcase><skipped type="pytest.skip" message="requires a CPU-only extension"/></testcase>', 0, True),
+    ('<testcase name="pass"/><testcase><skipped type="pytest.skip" message="requires CPU-only extension"/></testcase>', 0, True),
+    ('<testcase name="pass"/><testcase><skipped type="pytest.skip" message="requires a CPU-only extension"/></testcase>', 0, True),
     ('<testcase/><testcase><skipped type="pytest.skip" message="CUDA device is unavailable"/></testcase>', 0, False),
     ('<testcase/><testcase><skipped type="pytest.xfail" message="requires CPU-only extension"/></testcase>', 0, False),
 ])
 def test_junit_policy(tmp_path, body, code, accepted):
     path = tmp_path / "junit.xml"
     path.write_text(f'<testsuites><testsuite>{body}</testsuite></testsuites>')
-    assert acceptance.junit_result(path, code)["accepted"] is accepted
+    assert acceptance.junit_result(path, code, {})["accepted"] is accepted
+
+
+def test_junit_coverage_is_per_contract_and_rejects_duplicates(tmp_path):
+    path = tmp_path / "junit.xml"
+    def check(*names):
+        cases = ''.join(f'<testcase classname="module" name="{n}"/>' for n in names)
+        path.write_text(f'<testsuite>{cases}</testsuite>')
+        return acceptance.junit_result(path, 0, {"module": 2, "module::test_ad": 1})
+
+    assert check("test_ad[0]", "test_ad[1]", "test_new")["accepted"]
+    assert not check("test_ad[0]")["accepted"]
+    assert not check("test_ad[0]", "test_ad[0]")["accepted"]
+    assert not check("test_other", "test_new")["accepted"]
+
+
+@pytest.mark.parametrize("suite", acceptance.SUITES)
+def test_production_suite_rejects_one_pass(tmp_path, suite):
+    path = tmp_path / "junit.xml"
+    path.write_text('<testsuite><testcase name="one"/></testsuite>')
+    result = acceptance.junit_result(path, 0, acceptance.MIN_PASSES[suite])
+    assert not result["accepted"] and result["coverage_errors"]
 
 
 def test_environment(monkeypatch):
@@ -166,6 +187,7 @@ def test_fixed_suites_all_run_and_each_needs_passes(tmp_path, monkeypatch, empty
     output = tmp_path / "results"
     monkeypatch.setattr(acceptance, "preflight", lambda *args: None)
     calls = []
+    monkeypatch.setattr(acceptance, "MIN_PASSES", {s: {"fixture": 1} for s in acceptance.SUITES})
 
     def run(command, **kwargs):
         if command[0] == "git":
@@ -173,7 +195,7 @@ def test_fixed_suites_all_run_and_each_needs_passes(tmp_path, monkeypatch, empty
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         calls.append(command[4])
         xml = Path(command[-1].split("=", 1)[1])
-        xml.write_text('<testsuites><testsuite>' + ('<testcase/>' if not empty_suite or len(calls) != 2 else '') +
+        xml.write_text('<testsuites><testsuite>' + ('<testcase classname="fixture" name="one"/>' if not empty_suite or len(calls) != 2 else '') +
                        '</testsuite></testsuites>')
         assert command[:4] == [sys.executable, "-I", "-m", "pytest"]
         assert "xfail_strict=true" in command
@@ -198,7 +220,7 @@ def test_real_pytest_junit_skip_format(tmp_path):
     process = subprocess.run(
         [sys.executable, "-I", "-m", "pytest", str(source), "-q", f"--junitxml={xml}"],
         cwd=tmp_path, env=acceptance.environment(), capture_output=True, text=True, timeout=30)
-    result = acceptance.junit_result(xml, process.returncode)
+    result = acceptance.junit_result(xml, process.returncode, {})
     assert result["accepted"], process.stdout + process.stderr
     assert result["passed"] == 1 and len(result["skipped"]) == 1
 

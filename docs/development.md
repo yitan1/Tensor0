@@ -408,6 +408,8 @@ path exclusions that could leave required checks pending. Its lightweight
 classifier skips the native CPU matrix and Pyright only when every changed path
 is under `docs/` or is `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CITATION.cff`, or
 `mkdocs.yml`. Mixed changes and unknown paths require full CPU verification.
+Only PR runs share a cancellation group. Pushes and manual runs have independent
+run IDs so a later docs-only push cannot cancel or replace pending CPU checks.
 Push classification uses the entire event's before/after range; PR classification
 uses the event's base/head commits. Renames include both paths. Missing diff
 history or an empty diff conservatively requires CPU verification.

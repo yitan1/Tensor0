@@ -17,7 +17,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 from cuda_candidate import ABIS, CORE_PLATFORMS, verify_files, verify_run
-from cuda_acceptance import BUILD_FIELDS, SUITES, junit_result
+from cuda_acceptance import BUILD_FIELDS, MIN_PASSES, SUITES, junit_result
 
 
 def require(ok, message):
@@ -304,7 +304,7 @@ def verify_evidence(path, build, version, binary_sha256, cuda_binary_sha256):
             tree = ET.fromstring(xml)
             require(not list(tree.iter('failure')) and not list(tree.iter('error')),
                     'GPU JUnit contains failures/errors')
-            result = junit_result(io.BytesIO(xml), suite.get('returncode'))
+            result = junit_result(io.BytesIO(xml), suite.get('returncode'), MIN_PASSES[SUITES[i]])
             require(type(suite.get('passed')) is int and type(suite.get('failed')) is int
                     and type(suite.get('returncode')) is int and result['accepted'] and all(suite.get(k) == v for k, v in result.items()),
                     f'Unaccepted or mismatched GPU JUnit: {SUITES[i]}')

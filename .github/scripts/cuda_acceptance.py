@@ -6,6 +6,7 @@ Native standalone source contracts are separate and are not executed here.
 """
 
 import argparse
+from collections import Counter
 import hashlib
 from importlib import metadata
 import json
@@ -25,6 +26,32 @@ SUITES = (
     "tests/stride/native/cuda/test_boundary.py",
     "tests/tensor/test_cuda_integration.py",
 )
+# Reviewed 0.4.1 coverage floors, not exact totals. Additions need no update.
+# Count primitive modules separately and individual contracts in single-file suites.
+MIN_PASSES = {
+    SUITES[0]: {
+        "tests.stride.jax.cuda.test_" + name: count for name, count in {
+            "accumulation": 227, "accumulation_lifecycle": 17,
+            "copy": 34, "copy_lifecycle": 11,
+            "dot": 117, "dot_lifecycle": 15,
+            "reduction": 210, "reduction_lifecycle": 19,
+            "update": 99, "update_lifecycle": 12,
+            "parallel_fiber": 20, "partitioning": 5, "prepared": 64,
+        }.items()
+    },
+    SUITES[1]: {
+        "tests.stride.native.cuda.test_boundary::test_invalid_host_layout": 11,
+        "tests.stride.native.cuda.test_boundary::test_invalid_buffer_metadata": 7,
+    },
+    SUITES[2]: {
+        "tests.tensor.test_cuda_integration::test_public_forward_matrix": 24,
+        "tests.tensor.test_cuda_integration::test_transform_trace_ad_and_external_vmap": 24,
+        "tests.tensor.test_cuda_integration::test_scale_coefficient_vjp_uses_public_jax_path": 8,
+        "tests.tensor.test_cuda_integration::test_public_factorizations_and_solve_forward": 8,
+        "tests.tensor.test_cuda_integration::test_fermionic_signs_and_grad": 4,
+        "tests.tensor.test_cuda_integration::test_su2_narrow_x64_structural_coefficients": 4,
+    },
+}
 ALLOWED_SKIPS = {"requires a CPU-only extension", "requires CPU-only extension"}
 BUILD_FIELDS = ("source_commit", "wheel", "sha256", "cuda_arch", "cuda_toolkit",
                 "python", "rust", "cxx", "workflow_run_url", "cuda_wheel", "cuda_sha256")
@@ -157,10 +184,16 @@ def preflight(wheel, cuda_wheel, build, report, cpu_report=None):
     require(driver.returncode == 0, "nvidia-smi failed")
 
 
-def junit_result(path, returncode):
+def junit_result(path, returncode, minimum_passes):
     cases = list(ET.parse(path).getroot().iter("testcase"))
     result = {"returncode": returncode, "passed": 0, "failed": 0, "skipped": []}
+    passes = Counter()
+    seen = set()
     for case in cases:
+        module, name = case.get("classname", ""), case.get("name", "")
+        if (module, name) in seen:
+            result["duplicate"] = f"{module}::{name}"
+        seen.add((module, name))
         skip = case.find("skipped")
         if skip is not None:
             result["skipped"].append({"case": case.get("classname", "") + "::" + case.get("name", ""),
@@ -170,7 +203,13 @@ def junit_result(path, returncode):
             result["failed"] += 1
         else:
             result["passed"] += 1
+            passes[module] += 1
+            passes[module + "::" + name.partition("[")[0]] += 1
+    for key, minimum in minimum_passes.items():
+        if passes[key] < minimum:
+            result.setdefault("coverage_errors", []).append(f"{key}: {passes[key]} passed, need {minimum}")
     result["accepted"] = (returncode == 0 and result["passed"] > 0 and result["failed"] == 0
+                          and "duplicate" not in result and "coverage_errors" not in result
                           and all(s["reason"] in ALLOWED_SKIPS and s["type"] == "pytest.skip"
                                   for s in result["skipped"]))
     return result
@@ -232,7 +271,7 @@ def main(argv=None):
                                          stderr=subprocess.STDOUT)
             entry["returncode"] = process.returncode
             try:
-                entry.update(junit_result(xml, process.returncode))
+                entry.update(junit_result(xml, process.returncode, MIN_PASSES[suite]))
             except (OSError, ET.ParseError) as error:
                 entry.update(accepted=False, error=str(error))
         report["accepted"] = all(s["accepted"] for s in report["suites"])

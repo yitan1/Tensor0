@@ -220,20 +220,30 @@ def reports(build):
                driver={'returncode': 0}, devices={'cpu': ['cpu'], 'cuda': ['gpu']}, cuda_registration=['copy_f32'])
     gpu['origins']['companion'] = '/venv/tensor0_cuda12/_stride_cuda.so'
     gpu['installed_packages']['tensor0-cuda12'] = VERSION
-    gpu['suites'] = [dict(suite=s, returncode=0, passed=1, failed=0, skipped=[], accepted=True,
+    gpu['suites'] = [dict(suite=s, returncode=0, passed=sum(release.MIN_PASSES[s].values()),
+                          failed=0, skipped=[], accepted=True,
                           command=['/venv/bin/python', '-I', '-m', 'pytest', s, '-ra', '-o', 'addopts=',
                                    '-o', 'xfail_strict=true', f'--junitxml=/output/suite-{i}.xml'])
                      for i, s in enumerate(release.SUITES)]
     return cpu, gpu
 
 
-def evidence(tmp_path, cpu, gpu, *, xml=None, remove=None, extra=None):
+def suite_xml(suite, skip=''):
+    cases = []
+    for key, count in release.MIN_PASSES[suite].items():
+        module, _, function = key.partition('::')
+        cases.extend(f'<testcase classname="{module}" name="{function or "test_case"}[{i}]"/>'
+                     for i in range(count))
+    return '<testsuite>' + ''.join(cases) + skip + '</testsuite>'
+
+
+def evidence(tmp_path, cpu, gpu, *, xml=None, remove=None, extra=None, skip=''):
     entries = {'cpu/report.json': json.dumps(cpu), 'gpu/report.json': json.dumps(gpu),
                'cpu/preflight.log': 'Preflight passed\n', 'gpu/preflight.log': 'Preflight passed\n',
                'cpu/cpu-smoke.log': 'fixture'}
     for i in range(3):
         entries[f'gpu/suite-{i}.log'] = 'fixture'
-        entries[f'gpu/suite-{i}.xml'] = xml or '<testsuite><testcase name="passes"/></testsuite>'
+        entries[f'gpu/suite-{i}.xml'] = xml or suite_xml(release.SUITES[i], skip)
     if remove:
         entries.pop(remove)
     if extra:
@@ -249,7 +259,7 @@ def test_production_reports(tmp_path, candidate):
 
 
 @pytest.mark.parametrize('change', ['false', 'experimental', 'commit', 'core', 'url', 'version',
-                                   'origins', 'clean', 'suite', 'zero', 'failed', 'missing', 'json', 'traversal', 'both_core', 'addon_binary', 'two_venvs', 'native_origin', 'executable'])
+                                   'origins', 'clean', 'suite', 'partial', 'zero', 'failed', 'missing', 'json', 'traversal', 'both_core', 'addon_binary', 'two_venvs', 'native_origin', 'executable'])
 def test_evidence_failures(tmp_path, candidate, change):
     cpu, gpu = reports(candidate[2])
     kwargs = {}
@@ -284,6 +294,10 @@ def test_evidence_failures(tmp_path, candidate, change):
         gpu['checkout_status'] = 'M modified.py'
     elif change == 'suite':
         gpu['suites'][0]['suite'] = 'tests/unexpected'
+    elif change == 'partial':
+        for suite in gpu['suites']:
+            suite['passed'] = 1
+        kwargs['xml'] = '<testsuite><testcase name="one"/></testsuite>'
     elif change == 'zero':
         kwargs['xml'] = '<testsuite/>'
     elif change == 'failed':
@@ -304,10 +318,10 @@ def test_evidence_failures(tmp_path, candidate, change):
 @pytest.mark.parametrize('reason', ['requires a CPU-only extension', 'requires CPU-only extension', 'no GPU'])
 def test_skip_policy(tmp_path, candidate, reason):
     cpu, gpu = reports(candidate[2])
-    xml = f'<testsuite><testcase name="passes"/><testcase name="skip"><skipped type="pytest.skip" message="{reason}"/></testcase></testsuite>'
+    skip = f'<testcase name="skip"><skipped type="pytest.skip" message="{reason}"/></testcase>'
     for suite in gpu['suites']:
         suite['skipped'] = [{'case': '::skip', 'reason': reason, 'type': 'pytest.skip', 'detail': None}]
-    path = evidence(tmp_path, cpu, gpu, xml=xml)
+    path = evidence(tmp_path, cpu, gpu, skip=skip)
     if reason == 'no GPU':
         with pytest.raises(ValueError):
             release.verify_evidence(path, candidate[2], VERSION, BINARY_SHA, BINARY_SHA)
