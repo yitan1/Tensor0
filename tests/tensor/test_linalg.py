@@ -1079,6 +1079,35 @@ def test_norm_preserves_scale_across_representations(dtype, value):
         assert float(result) / value == pytest.approx(2 ** 0.5, rel=1e-3 if dtype == jnp.float16 else 1e-6)
 
 
+def test_eager_two_norm_reuses_unit_weight_layouts():
+    v = space(U1Irrep, {0: 1, 1: 2})
+    data = jnp.arange(5, dtype=jnp.float32)
+    tensor = TensorMap(hom((v,), (v,)), data)
+    diagonal = tensor0.DiagonalTensorMap(ComplexSpace(5), data)
+    expected = tensor.norm()
+    with jax.no_tracing():
+        actual = diagonal.norm()
+    assert_allclose(actual, expected)
+
+
+def test_weighted_two_norm_complex_derivatives_and_batching():
+    v = space(SU2Irrep, {0: 1, 2: 1})
+    target = hom((v,), (v,))
+    data = jnp.array([3j, 1 + 2j], dtype=jnp.complex64)
+
+    def norm(x):
+        return TensorMap(target, x).norm()
+
+    expected = jnp.sqrt(jnp.float32(24))
+    gradient = jnp.array([-3j, 3 - 6j]) / expected
+    value, tangent = jax.jvp(norm, (data,), (jnp.ones_like(data),))
+    assert_allclose(value, expected)
+    assert_allclose(tangent, jnp.real(gradient.sum()))
+    assert_allclose(jax.grad(norm)(data), gradient)
+    batch = jnp.stack([data, 2 * data])
+    assert_allclose(jax.jit(jax.vmap(norm))(batch), jnp.stack([expected, 2 * expected]))
+
+
 def test_complex_norm_curvature_at_zero_entry():
     p = ComplexSpace(2)
     target = hom([p], [p])

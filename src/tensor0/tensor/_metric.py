@@ -32,6 +32,20 @@ def _accumulation_dtype(dtype: jnp.dtype) -> jnp.dtype | None:
 
 def _weighted_norm(data: Array, blocks: tuple[tuple[slice, int], ...], p: float) -> Array:
     """Compute a quantum-dimension weighted norm without squaring unscaled entries."""
+    # Unit weights need no layout in the JIT key, even across different spaces.
+    if all(weight == 1 for _, weight in blocks):
+        blocks = ()
+    if p == 2:
+        return _two_norm(data, blocks)
+    return _scaled_norm(data, blocks, p)
+
+
+@jax.jit(static_argnums=(1,))
+def _two_norm(data: Array, blocks: tuple[tuple[slice, int], ...]) -> Array:
+    return _scaled_norm(data, blocks, 2.0)
+
+
+def _scaled_norm(data: Array, blocks: tuple[tuple[slice, int], ...], p: float) -> Array:
     if not jnp.issubdtype(data.dtype, jnp.inexact):
         data = data.astype(jnp.result_type(data, 0.0))
     result_dtype = jnp.real(data).dtype
@@ -53,7 +67,7 @@ def _weighted_norm(data: Array, blocks: tuple[tuple[slice, int], ...], p: float)
             terms = terms + jnp.square(jnp.imag(data) / scale)
     else:
         terms = (magnitude / scale) ** p
-    if all(weight == 1 for _, weight in blocks):
+    if not blocks:
         total = jnp.sum(terms)
     else:
         total = jnp.zeros((), dtype=terms.dtype)
