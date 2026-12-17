@@ -24,6 +24,7 @@ def _strided_affine_transform(
     entries: Iterable[tuple[int, int, object]], permutation: tuple[int, ...],
     output_size: int, result_dtype: DTypeLike, shape_error: str,
     source_subblocks_partitioned: bool = False,
+    typed_scalars: bool = False,
 ) -> Array:
     """Transform packed subblocks into fresh storage, preserving storage batches.
 
@@ -33,6 +34,7 @@ def _strided_affine_transform(
     subblocks; only unique selections then prove disjoint transpose writes.
     Native checks address safety, not cross-record uniqueness. Coefficients are scalars
     shared across batches, normalized against source dtype without serialization.
+    With typed_scalars, the caller supplies strong scalars in the source dtype.
     With disjoint outputs and no coefficients, Copy preserves identity bits. Otherwise accumulation
     starts each sum at zero and binds None/zero/one/general scaling per record.
     Its mixed arithmetic and writeback rules apply, not legacy staged casts or
@@ -89,10 +91,11 @@ def _strided_affine_transform(
             weighted = True
             if type(coefficient) is float and coefficient == 1.0:
                 continue
-            factor = normalize_coefficient(source.dtype, coefficient)
-            if factor.ndim != 0:
-                raise ValueError("affine transform coefficients must be scalars shared across storage batches")
-            coefficients.append(factor)
+            if not typed_scalars:
+                coefficient = normalize_coefficient(source.dtype, coefficient)
+                if coefficient.ndim != 0:
+                    raise ValueError("affine transform coefficients must be scalars shared across storage batches")
+            coefficients.append(coefficient)
             coefficient_records.append(record_index)
     parameters = dict(records=tuple(records), output_size=output_size,
                       dtype=jax.dtypes.canonicalize_dtype(result_dtype))
@@ -225,24 +228,28 @@ def _strided_grouped_transform(
     unpack_records = []
     buckets: dict[tuple[int, int, int], list[_native.GenericTransformData]] = {}
     direct_entries = []
+    # Bind static NumPy scalars directly instead of dispatching a JAX conversion per group.
+    typed_scalars = source.dtype == result_dtype and all(
+        isinstance(entry, _native.GenericTransformData) for entry in data
+    )
+    convert = np.asarray if typed_scalars else jnp.asarray
     for entry in data:
         rows, cols = entry.transform.shape
         if rows == cols == 1:
-            factor = jnp.asarray(entry.transform.reshape(()), dtype=result_dtype)
+            factor = convert(entry.transform.reshape(()), dtype=result_dtype)
             direct_entries.append((entry.src_indices[0], entry.dst_indices[0], factor))
             continue
         size = prod(source_subblocks[entry.src_indices[0]].sizes)
         buckets.setdefault((rows, cols, size), []).append(entry)
 
     indices = None
-    if (buckets and direct_entries and source.dtype == result_dtype
+    if (buckets and direct_entries and typed_scalars
             and source.dtype in (jnp.float32, jnp.float64, jnp.complex64, jnp.complex128)
             and jax.typeof(source).sharding.mesh.empty
             and isinstance(source_layout, _native.DegeneracyStructure)
             and isinstance(destination_layout, _native.DegeneracyStructure)
             and source.shape[-1] == source_layout.total_dim
-            and max(source_layout.total_dim, destination_layout.total_dim) <= np.iinfo(np.int32).max
-            and all(isinstance(group, _native.GenericTransformData) for group in data)):
+            and max(source_layout.total_dim, destination_layout.total_dim) <= np.iinfo(np.int32).max):
         indices = _grouped_indices(buckets, source_subblocks, destination_subblocks, permutation)
 
     # Assign both offsets in bucket order. Unpack still targets the original subblocks.
@@ -301,7 +308,7 @@ def _strided_grouped_transform(
     if direct_entries:
         result = _strided_affine_transform(
             source, source_subblocks=source_subblocks, destination_subblocks=destination_subblocks,
-            entries=direct_entries, permutation=permutation,
+            entries=direct_entries, permutation=permutation, typed_scalars=typed_scalars,
             output_size=destination_layout.total_dim, result_dtype=result_dtype,
             shape_error="generic tree transform destination subblock shapes are inconsistent",
             source_subblocks_partitioned=isinstance(source_layout, _native.DegeneracyStructure),

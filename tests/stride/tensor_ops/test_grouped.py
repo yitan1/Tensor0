@@ -9,8 +9,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tensor0 import _native
+from tensor0 import SU2Irrep, _native, hom, space
 from tensor0._stride import _tensor_ops as _transform
+from tensor0.operations.transforms import _treepermuter
+from tensor0.structure import get_degeneracystructure
 
 from tests.stride.support.availability import check_cuda_rejection, native_available
 from tests.stride.support.oracles.grouped import oracle
@@ -21,6 +23,52 @@ pytestmark = pytest.mark.skipif(not native_available(), reason='native CPU strid
 
 def block(shape, strides, offset):
     return SimpleNamespace(sizes=shape, strides=strides, offset=offset)
+
+
+@pytest.fixture
+def singlet_swap():
+    spin = space(SU2Irrep, {1: 1})
+    target = hom((spin, spin), ())
+    layout = get_degeneracystructure(target)
+    groups = _treepermuter(target, target, (1, 0), ()).generic_data
+    return layout, layout, jnp.float32, (1, 0), groups
+
+
+def test_native_scalar_binds_in_source_dtype(singlet_swap, monkeypatch):
+    coefficients = []
+    bind = _transform.accumulation_p.bind
+
+    def capture(data, *factors, **kwargs):
+        if data is source:  # Exclude JAX's internal rebind with tracers.
+            coefficients.extend(factors)
+        return bind(data, *factors, **kwargs)
+
+    monkeypatch.setattr(_transform.accumulation_p, 'bind', capture)
+    source = jnp.array([3.0], dtype=jnp.float32)
+    result = _transform._strided_grouped_transform(source, *singlet_swap)
+    factor, = coefficients
+    assert isinstance(factor, np.ndarray) and factor.shape == () and factor.dtype == source.dtype
+    np.testing.assert_array_equal(result, -source)
+
+
+def test_native_scalar_preserves_strict_mixed_dtype_rejection(singlet_swap):
+    source = jnp.ones(1, dtype=jnp.float16)
+    with jax.numpy_dtype_promotion('strict'), pytest.raises(jax.dtypes.TypePromotionError):
+        _transform._strided_grouped_transform(source, *singlet_swap)
+
+
+def test_dynamic_scalar_matrix_remains_differentiable(singlet_swap):
+    layout, _, dtype, permutation, _ = singlet_swap
+
+    def run(source, matrix):
+        group = SimpleNamespace(src_indices=(0,), dst_indices=(0,), transform=matrix)
+        groups = cast(tuple[_native.GenericTransformData, ...], (group,))
+        return _transform._strided_grouped_transform(source, layout, layout, dtype, permutation, groups).sum()
+
+    source = jnp.array([3.0], dtype=jnp.float32)
+    matrix = jnp.ones((1, 1), dtype=source.dtype)
+    gradient = jax.jit(jax.grad(run, argnums=1))(source, matrix)
+    np.testing.assert_array_equal(gradient, [[3.0]])
 
 
 def test_direct_conversion_follows_multiplication():

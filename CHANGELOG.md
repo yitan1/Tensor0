@@ -4,6 +4,18 @@ User-facing changes are recorded here. Before 1.0, patch releases preserve the
 documented public API; breaking changes require a minor release and migration
 notes. See [Support and compatibility](docs/support.md).
 
+## Unreleased
+
+### Performance
+
+- Reduce first-call compilations for the default `TensorMap` and
+  `DiagonalTensorMap` two-norm by staging the scaled reduction. Unit-weight
+  layouts can share a compilation. Floating-point rounding may differ from
+  earlier eager execution. [#8](https://github.com/yitan1/Tensor0/issues/8)
+- Reduce eager dispatch overhead in grouped fusion-tree transforms by reshaping
+  scalar coefficients before JAX conversion and passing same-dtype native
+  coefficients directly to the accumulation primitive.
+
 ## 0.4.1 — 2026-12-17
 
 Available on [PyPI](https://pypi.org/project/tensor0/0.4.1/), with the optional
