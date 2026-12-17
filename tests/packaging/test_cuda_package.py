@@ -16,7 +16,7 @@ import pytest
 from tests.stride.support.paths import REPO_ROOT
 
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 
 def test_distribution_versions_and_exact_pairing():

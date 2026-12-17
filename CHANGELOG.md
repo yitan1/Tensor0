@@ -4,7 +4,10 @@ User-facing changes are recorded here. Before 1.0, patch releases preserve the
 documented public API; breaking changes require a minor release and migration
 notes. See [Support and compatibility](docs/support.md).
 
-## Unreleased
+## 0.4.2 — Unreleased candidate
+
+The optional CUDA companion must match the core at 0.4.2. Python and JAX
+requirements are unchanged.
 
 ### Performance
 
