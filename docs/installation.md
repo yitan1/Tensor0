@@ -3,10 +3,10 @@
 ## Install from PyPI
 
 The current PyPI release is
-[Tensor0 0.4.1](https://pypi.org/project/tensor0/0.4.1/),
+[Tensor0 0.4.2](https://pypi.org/project/tensor0/0.4.2/),
 published on 2026-12-17 UTC.
 
-### Published 0.4.1 platform availability
+### Published 0.4.2 platform availability
 
 | Platform | Prebuilt core wheels | Status |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ Use a virtual environment:
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install tensor0==0.4.1
+python -m pip install tensor0==0.4.2
 python -m pip check
 ```
 
@@ -50,7 +50,7 @@ supported wheel:
   (including `ar`).
 - A **C++20-capable compiler** and its standard library. The build defaults to
   `/usr/bin/c++`; set `CXX` to select another compiler. `CXXFLAGS` is not used.
-- maturin **>=1.15.0,<2** for the 0.4.1 core (validation uses **1.15.0**);
+- maturin **>=1.15.0,<2** for the 0.4.2 core (validation uses **1.15.0**);
   PyO3 and Rust `numpy` **0.29** are Cargo build dependencies.
 - A supported Python interpreter and access to the pinned Python dependencies
   and Cargo crates, or suitable local caches. The source-build procedure below
@@ -68,7 +68,7 @@ cache behavior and jobserver details.
 
 ## Source install
 
-The current release is **0.4.1**, with validated ordinary CPython **3.12–3.15**
+The current release is **0.4.2**, with validated ordinary CPython **3.12–3.15**
 wheels and exact JAX/JAXLIB **0.11.2**. Free-threaded Python is unsupported.
 Linux x86_64 (glibc >=2.28) and macOS 15+ ARM64 CPU passed installed-wheel
 acceptance. Use a fresh environment with Python 3.12+:
@@ -95,7 +95,7 @@ versions and installed import origins with the smoke check below.
 For CUDA development, rebuild the companion from matching source with the
 same version as the core and 0.11.2 FFI headers. The CUDA initialization ABI
 changed in **0.4.0**. Do not mix a 0.3.0 core or companion with a 0.4.x build.
-The published 0.4.1 pair passed exact-byte CPU/GPU
+The published 0.4.2 pair passed exact-byte CPU/GPU
 acceptance; source rebuilds require their own validation. The published command
 below installs that released pair.
 
@@ -134,12 +134,12 @@ This is a smoke check, not comprehensive numerical acceptance. See the
 
 ## Experimental CUDA
 
-Version 0.4.1 provides a separate
-[`tensor0-cuda12` companion](https://pypi.org/project/tensor0-cuda12/0.4.1/)
+Version 0.4.2 provides a separate
+[`tensor0-cuda12` companion](https://pypi.org/project/tensor0-cuda12/0.4.2/)
 with an exact matching core version. Install the published pair using:
 
 ```bash
-python -m pip install "tensor0[cuda12]==0.4.1"
+python -m pip install "tensor0[cuda12]==0.4.2"
 python -m pip check
 ```
 

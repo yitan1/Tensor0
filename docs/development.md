@@ -3,7 +3,7 @@
 Tensor0 is developed from a source checkout with Python, Rust, uv, maturin, and
 pytest.
 
-The current release is **0.4.1**, requiring Python **>=3.12** and exact
+The current release is **0.4.2**, requiring Python **>=3.12** and exact
 JAX/JAXLIB **0.11.2**, with PyO3 and Rust `numpy` **0.29**. Core source builds
 use maturin **>=1.15.0,<2**; validation tooling is fixed to **1.15.0**. Ordinary
 CPython **3.12–3.15** is the validated wheel matrix; free-threaded builds are not
@@ -235,11 +235,11 @@ publication. All four hosted macOS 15 jobs passed for the published 0.2.0
 artifacts; the M5 result above is separate source-validation evidence. See
 [Releasing](releasing.md) for the fixed nine-core/eleven-final artifact contract.
 
-Release 0.4.1 retains the release matrix of ordinary CPython **3.12–3.15**
+Release 0.4.2 retains the release matrix of ordinary CPython **3.12–3.15**
 and exact JAX/JAXLIB **0.11.2**, with full endpoint suites on **3.12/3.15** and
 bounded intermediate-ABI contracts on **3.13/3.14** as described in
 [Releasing](releasing.md). All eight wheel jobs and same-commit CI passed for
-published 0.4.1, including all four hosted macOS 15 jobs. Future releases still
+published 0.4.2, including all four hosted macOS 15 jobs. Future releases still
 require their own evidence; the historical M5 and 0.2.0 results remain separate.
 
 ## Optional CUDA stride build
@@ -254,7 +254,7 @@ is `crates/tensor0-cuda12`, using standard setuptools and a std-only Rust builde
 uv build --sdist crates/tensor0-cuda12 --out-dir /tmp/addon-dist
 # Extract the sdist outside the checkout, then build that extracted project:
 CUDA_HOME=/usr/local/cuda TENSOR0_CUDA_ARCH=sm_80 \
-    uv build --wheel /absolute/extracted/tensor0_cuda12-0.4.1 --out-dir /tmp/addon-dist
+    uv build --wheel /absolute/extracted/tensor0_cuda12-0.4.2 --out-dir /tmp/addon-dist
 ```
 
 Build dependencies are provisioned in isolation. The sdist copies canonical CUDA
@@ -267,12 +267,12 @@ repaired addon enters the candidate directory. No NVIDIA runtime/driver is
 bundled and the linker adds no RPATH. Actual repair/ELF inspection, not a
 setuptools retag, must establish compliance. The core continues to use maturin.
 
-Release 0.4.1 coordinates both Python distributions and Cargo,
+Release 0.4.2 coordinates both Python distributions and Cargo,
 with exact reciprocal dependency pins (the core pin is in its `cuda12` extra).
 The source `tensor0[cuda12]` extra selects the matching addon and
 `jax[cuda12]==0.11.2`; the addon requires external
 `nvidia-cuda-runtime-cu12>=12.9.79,<13`. Published CPU 0.1.0 cannot be paired with
-this addon. Published 0.4.1/JAX 0.11.2 artifacts passed all four CUDA ABI jobs
+this addon. Published 0.4.2/JAX 0.11.2 artifacts passed all four CUDA ABI jobs
 and exact-pair A100 acceptance without changing the accepted core bytes.
 Historical 0.2.0 artifacts passed their own exact-pair acceptance. Neither
 establishes compatibility beyond the documented CUDA matrix.

@@ -19,10 +19,10 @@ The released 0.2.0 package's Python >=3.11 metadata is an eligibility range, not
 future interpreters work. CI results establish only the versions, platforms and
 paths actually executed. Skipped device tests are not acceptance evidence.
 
-## Current release: 0.4.1
+## Current release: 0.4.2
 
-Published on **2026-12-17 UTC** on [PyPI](https://pypi.org/project/tensor0/0.4.1/)
-with the matching [CUDA companion](https://pypi.org/project/tensor0-cuda12/0.4.1/).
+Published on **2026-12-17 UTC** on [PyPI](https://pypi.org/project/tensor0/0.4.2/)
+with the matching [CUDA companion](https://pypi.org/project/tensor0-cuda12/0.4.2/).
 
 | Area | Policy and validation |
 | --- | --- |
@@ -31,7 +31,7 @@ with the matching [CUDA companion](https://pypi.org/project/tensor0-cuda12/0.4.1
 | CPU platforms | Linux **x86_64**, glibc **>=2.28**; macOS **15+ ARM64 CPU** |
 | Verification | All eight Linux manylinux_2_28/macOS 15 ARM64 wheel jobs and same-commit CI passed; daily Linux CPU CI endpoints **3.12/3.15** |
 | Native build tools | Rust **>=1.87**, C++20, PyO3/Rust `numpy` **0.29**, maturin **>=1.15.0,<2** (fixed validation tool **1.15.0**) |
-| CUDA 12 | Matching **0.4.1** companion; all four ABI jobs and exact-pair A100 (`sm_80`) CPU/GPU acceptance passed within the existing experimental operation/dtype/AD scope |
+| CUDA 12 | Matching **0.4.2** companion; all four ABI jobs and exact-pair A100 (`sm_80`) CPU/GPU acceptance passed within the existing experimental operation/dtype/AD scope |
 
 All eleven published distributions match the original accepted bytes. CUDA
 addon installation left the accepted core bytes unchanged. Validation establishes
