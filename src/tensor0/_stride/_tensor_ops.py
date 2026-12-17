@@ -228,7 +228,7 @@ def _strided_grouped_transform(
     for entry in data:
         rows, cols = entry.transform.shape
         if rows == cols == 1:
-            factor = jnp.asarray(entry.transform, dtype=result_dtype).reshape(())
+            factor = jnp.asarray(entry.transform.reshape(()), dtype=result_dtype)
             direct_entries.append((entry.src_indices[0], entry.dst_indices[0], factor))
             continue
         size = prod(source_subblocks[entry.src_indices[0]].sizes)
