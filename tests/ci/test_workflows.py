@@ -72,6 +72,19 @@ def test_wheel_smoke_requires_final_python_and_direct_tensor_map_vmap():
     assert 'jax.jit(jax.vmap(lambda a: a @ a))(batched_symmetric)' in smoke
 
 
+def test_publish_requires_the_cpu_producers_linux_baseline():
+    producer = (ROOT / '.github/workflows/artifacts.yml').read_text()
+    job = producer.split('  wheel:\n')[1].split('  macos-wheel:\n')[0]
+    assert '--junitxml=linux-pytest.xml' in job
+    assert 'digest=$(sha256sum dist/*.whl' in job
+    assert 'junit_suite_name=$GITHUB_SHA:$GITHUB_RUN_ID:$digest' in job
+    assert 'name: tensor0-linux-tests-${{ matrix.python }}-${{ github.sha }}' in job
+    verify = (ROOT / '.github/workflows/publish.yml').read_text().split('  publish:\n')[0]
+    download = verify.split('name: tensor0-linux-tests-3.12-${{ steps.provenance.outputs.sha }}')[1]
+    assert 'run-id: ${{ inputs.candidate_run_id }}' in download.split('      - name:')[0]
+    assert '--cpu-junit cpu-tests/linux-pytest.xml' in download
+
+
 def test_post_publish_is_read_only_and_uses_the_same_verified_manifest():
     workflow = (ROOT / '.github/workflows/publish.yml').read_text()
     before, check = workflow.split('\n  post-publish:\n')
@@ -188,7 +201,7 @@ def test_workflow_keeps_compile_route_and_reuses_manual_core():
     triggers = '\n' + text.split('\non:\n')[1].split('\npermissions:\n')[0]
     assert '\n  pull_request:\n    paths:\n' in triggers
     assert '\n  workflow_dispatch:\n' in triggers
-    assert '\n  push:' not in triggers
+    assert "if: always() && (github.event_name == 'pull_request' || needs.verify-candidate.result == 'success')" in text
     assert 'candidate_run_id:' in text and 'required: true' in text
     core_build, = (step for step in text.split('      - name:') if 'maturin build' in step)
     assert "if: github.event_name != 'workflow_dispatch'" in core_build
@@ -200,6 +213,24 @@ def test_workflow_keeps_compile_route_and_reuses_manual_core():
     repair, = (step for step in text.split('      - name:') if 'auditwheel repair' in step)
     assert '--plat manylinux_2_28_x86_64' in repair and '--only-plat' in repair
     assert '--exclude' not in text
+
+
+def test_cuda_main_push_compiles_only_the_companion():
+    workflow = (ROOT / '.github/workflows/cuda-build.yml').read_text()
+    push = workflow.split('\n  push:\n')[1].split('\n  pull_request:')[0]
+    assert 'branches: [main]' in push
+    for path in ('crates/tensor0-cuda12/**', 'crates/tensor0-py/build_helpers.rs',
+                 'crates/tensor0-py/native/layout/**', 'crates/tensor0-py/vendor/**',
+                 'crates/tensor0-py/native/ffi/buffers.h', 'crates/tensor0-py/native/ffi/errors.h'):
+        assert path in push
+    assert 'src/**' not in push and 'tests/**' not in push
+    assert 'group: cuda-build-${{ github.event_name }}-${{ github.ref }}' in workflow
+    job = workflow.split('  push-compile:\n')[1].split('  candidate-abi-smoke:')[0]
+    assert "if: github.event_name == 'push'" in job
+    assert '*cuda_toolkit' in job and '*repair_addon' in job
+    assert 'uv build --no-sources --wheel crates/tensor0-cuda12' in job
+    assert 'check_artifacts.py --cuda' in job
+    assert 'maturin' not in job and 'upload-artifact' not in job
 
 
 def test_shared_source_and_full_macos_matrix_gate():

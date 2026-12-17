@@ -120,9 +120,18 @@ jobs:
       - name: Full installed-wheel Python suite (baseline and highest ABI)
         if: matrix.python == '3.12' || matrix.python == '3.15'
         # Linux Rust/C++ contracts run once in the required same-commit CI.
-        run: >-
-          "$RUNNER_TEMP/wheel-test/bin/python" -I -m pytest tests -q -ra
-          --ignore=tests/stride/native/cpp/test_contracts.py
+        run: |
+          digest=$(sha256sum dist/*.whl | cut -d' ' -f1)
+          "$RUNNER_TEMP/wheel-test/bin/python" -I -m pytest tests -q -ra \
+            --ignore=tests/stride/native/cpp/test_contracts.py --junitxml=linux-pytest.xml \
+            -o "junit_suite_name=$GITHUB_SHA:$GITHUB_RUN_ID:$digest"
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.12' || matrix.python == '3.15'
+        with:
+          name: tensor0-linux-tests-${{ matrix.python }}-${{ github.sha }}
+          path: linux-pytest.xml
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: tensor0-wheel-${{ matrix.python }}-${{ github.sha }}

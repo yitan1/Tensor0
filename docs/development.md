@@ -317,9 +317,11 @@ same-type Copy, Update, Accumulation, Dot and Reduction, not dtype
 conversion or complete reverse-mode differentiation. See [CUDA support](cuda.md)
 for the supported coefficient types and limited AD paths.
 
-The artifact-only `cuda-build.yml` workflow keeps path-filtered PR compile
-checks separate from final candidates. Automatic runs build a standalone CPython
-3.12 core for validation and are marked `release_candidate: false`.
+The `cuda-build.yml` workflow keeps automatic checks separate from final candidates.
+For pushes to `main` that touch the companion, its shared inputs or its build
+checks, it compiles and repairs only the companion wheel from the checkout,
+checks the archive and uploads no candidate. Path-filtered PR runs also build a
+standalone CPython 3.12 core for validation and are marked `release_candidate: false`.
 A manual run on `main` requires `candidate_run_id`: a successful manual
 `artifacts.yml` run at the **exact same commit**. It verifies repository,
 workflow identity, event, branch, result and commit before downloading
@@ -424,8 +426,8 @@ setting, not something the workflows change automatically. Existing individual
 CPU/typing check names are retained; their docs-only skips do not mean tests ran.
 
 Documentation remains a separate strict, no-native-build check for all PRs and
-`main` pushes. CUDA compilation remains a conservatively path-filtered PR check;
-there is no automatic CUDA build on `main` pushes. Release artifacts, final CUDA
+`main` pushes. CUDA compilation is path-filtered on both PRs and pushes to `main`,
+with a narrower companion-only check for pushes. Release artifacts, final CUDA
 candidates, publication and standalone macOS validation remain manual-only.
 A light green documentation-only CI run is **not release verification**: release
 acceptance still requires successful actual CPU endpoint and blocking Pyright

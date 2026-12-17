@@ -155,6 +155,16 @@ file). Python 3.13 and 3.14 run bounded existing copy, update, reduction, dot an
 accumulation JIT/AD contracts instead; their wheel jobs remain mandatory.
 macOS Rust core and standalone C++ contracts run once on 3.12. Linux Rust
 workspace and standalone C++ contracts run once in required same-commit CI.
+
+Linux 3.12 and 3.15 upload `linux-pytest.xml` separately as
+`tensor0-linux-tests-<python>-<sha>`. The suite name records the source SHA,
+CPU workflow run ID and tested wheel SHA-256. Publication requires the 3.12
+report from that exact producer run, matching the Linux wheel used for GPU
+acceptance. The verifier rejects errors, failures, duplicate IDs, missing core
+test groups and fewer than 7,000 passing cases (excluding skips and subtests).
+The verified XML and its digest are retained with the release evidence, never
+in a distribution. Older candidates without this report cannot use this workflow.
+
 No CUDA extra is installed on macOS. Serial compilation can still exceed hosted
 runner memory; configuration alone is not a successful run.
 
@@ -261,8 +271,9 @@ python3.12 -m venv /tmp/tensor0-candidate
   do not replace wheel tests. A CPU pass does not establish CUDA support; do not
   generalize beyond the documented [CUDA matrix](cuda.md).
 
-The separate `cuda-build.yml` route retains path-filtered PR compile validation,
-which is **not** a final release candidate. For a final candidate, manually run
+The separate `cuda-build.yml` workflow checks the companion alone on relevant
+pushes to `main` and tests a core/addon pair on path-filtered PRs. Neither
+route produces a release candidate. For a final candidate, manually run
 it on `main` with the successful CPU `candidate_run_id` from `artifacts.yml` at
 exactly the same commit. The workflow verifies the producer's repository,
 workflow ID/path, manual event, main branch, completed success and source SHA,
@@ -298,7 +309,7 @@ version selection alone is not publication approval, and earlier combined-wheel
 CPU/A100 acceptance does not validate a new pair.
 Require independent out-of-tree sdist builds, actual run evidence, then
 [exact-pair acceptance](cuda.md#manual-installed-wheel-acceptance): install the
-core for CPU regression first, add only addon/dependencies to the SAME environment,
+core for the local CPU baseline first, add only addon/dependencies to the SAME environment,
 and verify unchanged core bytes before GPU tests. Both installed direct URLs,
 wheel hashes and clean source provenance are mandatory. No GPU runner or remote
 driver modification is required by this implementation phase.
@@ -393,7 +404,8 @@ gpu/suite-2.xml
 
 Do not add an outer archive directory, alternate reports, links or unrelated
 files. Preserve original reports and logs unchanged. The CPU runner reports an
-empty `suites` list and writes one `cpu-smoke.log`; it does not write CPU JUnit.
+empty `suites` list and writes one `cpu-smoke.log`. Do not add the Linux producer's
+JUnit to this manual archive; the verifier downloads it separately.
 The production clean-source check is performed in preflight: the report records
 `checkout.commit`/`checkout.root`, and consumes `checkout_status` rather than
 emitting a `source.is_clean` field. The publisher follows this actual schema.

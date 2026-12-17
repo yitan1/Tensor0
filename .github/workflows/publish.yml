@@ -76,6 +76,13 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ inputs.cuda_candidate_run_id }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tensor0-linux-tests-3.12-${{ steps.provenance.outputs.sha }}
+          path: cpu-tests
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.candidate_run_id }}
       - name: Verify eleven exact distributions and pinned manual evidence (no rebuild)
         env:
           CANDIDATE_SHA: ${{ steps.provenance.outputs.sha }}
@@ -85,7 +92,8 @@ jobs:
             --cuda-run-id "$CUDA_RUN_ID" --release-tag "$RELEASE_TAG" \
             --sha "$CANDIDATE_SHA" --asset-id "$ACCEPTANCE_ASSET_ID" \
             --evidence-sha256 "$ACCEPTANCE_SHA256" \
-            --cpu cpu-candidate --cuda cuda-candidate --dist dist --evidence evidence
+            --cpu cpu-candidate --cpu-junit cpu-tests/linux-pytest.xml \
+            --cuda cuda-candidate --dist dist --evidence evidence
       - uses: actions/upload-artifact@v4
         with:
           name: verified-pypi-dist-${{ steps.provenance.outputs.sha }}

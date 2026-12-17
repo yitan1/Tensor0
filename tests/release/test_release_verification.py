@@ -99,6 +99,42 @@ def verify(candidate):
     return release.verify_distributions(cpu, cuda, VERSION, SHA, '1', '2', REPO)
 
 
+@pytest.mark.parametrize('problem', [None, 'commit', 'run', 'wheel', 'failure', 'error', 'skip',
+                                    'duplicate', 'short', 'missing_group', 'totals', 'extra_suite'])
+def test_linux_cpu_regression(tmp_path, candidate, problem):
+    build = candidate[2]
+    identity = [SHA, '1', build['sha256']]
+    if problem in ('commit', 'run', 'wheel'):
+        identity[('commit', 'run', 'wheel').index(problem)] = 'wrong'
+    modules = ['tests.test_public_api', 'tests.test_transforms', 'tests.stride.jax.test_copy',
+               'tests.stride.ffi.test_copy', 'tests.tensor.test_ops', 'tests.packaging.test_vendor']
+    if problem == 'missing_group':
+        modules.pop()
+    cases = [f'<testcase classname="{modules[i % len(modules)]}" name="case[{i}]"/>'
+             for i in range(7000)]
+    if problem == 'duplicate':
+        cases.append(cases[0])
+    if problem == 'short':
+        cases.pop()
+    if problem in ('failure', 'error'):
+        cases[0] = cases[0][:-2] + f'><{problem}/></testcase>'
+    if problem == 'skip':
+        cases[0] = cases[0][:-2] + '><skipped/></testcase>'
+    cases.append('<testcase classname="tests.gpu" name="gpu"><skipped/></testcase>')
+    # Include a passing subtest in the header, just as pytest 9 does.
+    total = 1 if problem == 'totals' else len(cases) + 1
+    xml = (f'<testsuite name="{":".join(identity)}" tests="{total}" failures="0" errors="0" '
+           f'skipped="{2 if problem == "skip" else 1}">{"".join(cases)}</testsuite>')
+    path = tmp_path / 'linux-pytest.xml'
+    path.write_text('<testsuites>' + xml * (2 if problem == 'extra_suite' else 1) + '</testsuites>')
+    if problem:
+        with pytest.raises(ValueError):
+            release.verify_cpu_regression(path, build)
+    else:
+        assert release.verify_cpu_regression(path, build) == {
+            'passed': 7000, 'skipped': 1, 'sha256': release.sha256(path)}
+
+
 def test_exact_eleven(candidate):
     packages, build = verify(candidate)
     assert len(packages) == 11

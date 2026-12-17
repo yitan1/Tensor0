@@ -204,6 +204,34 @@ def verify_distributions(cpu, cuda, version, sha, cpu_id, cuda_id, repository):
     return packages, build
 
 
+def verify_cpu_regression(path, build):
+    root = ET.parse(path).getroot()
+    require(root.tag == 'testsuites' and len(root) == 1 and root[0].tag == 'testsuite',
+            'Expected one Linux pytest suite')
+    suite = root[0]
+    identity = ':'.join(build[k] for k in ('source_commit', 'cpu_candidate_run_id', 'sha256'))
+    require(suite.get('name') == identity, 'CPU regression commit, run or wheel mismatch')
+    require(suite.get('failures') == suite.get('errors') == '0'
+            and suite.find('.//failure') is None and suite.find('.//error') is None,
+            'CPU regression contains failures/errors')
+    cases = suite.findall('testcase')
+    ids = {(case.get('classname'), case.get('name')) for case in cases}
+    require(len(ids) == len(cases) and all(module and name for module, name in ids),
+            'Duplicate or missing CPU test IDs')
+    passed = [case for case in cases if case.find('skipped') is None]
+    # Pytest counts passing subtests in the header without separate testcase nodes.
+    require(int(suite.get('tests', '0')) >= len(cases)
+            and int(suite.get('skipped', '-1')) == len(cases) - len(passed),
+            'Inconsistent CPU regression totals')
+    # The 0.4.1 baseline had over 7,500 passes excluding standalone C++ contracts.
+    modules = {case.get('classname') for case in passed}
+    require(len(passed) >= 7000 and {'tests.test_public_api', 'tests.test_transforms'} <= modules
+            and all(any(m.startswith(prefix) for m in modules)
+                    for prefix in ('tests.stride.jax.', 'tests.stride.ffi.', 'tests.tensor.', 'tests.packaging.')),
+            'Incomplete installed-wheel CPU regression')
+    return {'sha256': sha256(path), 'passed': len(passed), 'skipped': len(cases) - len(passed)}
+
+
 def evidence_asset(repository, tag, asset_id, digest, destination):
     require(re.fullmatch(r'[1-9][0-9]*', asset_id), 'Asset ID must be a positive integer')
     require(re.fullmatch(r'[0-9a-f]{64}', digest), 'Evidence SHA256 must be lowercase hex')
@@ -329,7 +357,7 @@ def main():
         if name == 'stage':
             for option in ('sha', 'asset-id', 'evidence-sha256'):
                 command.add_argument('--' + option, required=True)
-            for option in ('cpu', 'cuda', 'dist', 'evidence'):
+            for option in ('cpu', 'cpu-junit', 'cuda', 'dist', 'evidence'):
                 command.add_argument('--' + option, required=True, type=Path)
     args = parser.parse_args()
     if args.command == 'provenance':
@@ -340,6 +368,7 @@ def main():
         version = args.release_tag[1:]
         packages, build = verify_distributions(args.cpu, args.cuda, version, args.sha,
                                                args.cpu_run_id, args.cuda_run_id, args.repository)
+        cpu_regression = verify_cpu_regression(args.cpu_junit, build)
         for name in sorted(packages):
             command = [sys.executable, str(Path(__file__).with_name('check_artifacts.py')),
                        str(args.cuda / name)]
@@ -349,6 +378,7 @@ def main():
                 command.append('--release-core')
             subprocess.run(command, check=True)
         args.evidence.mkdir(exist_ok=False)
+        shutil.copyfile(args.cpu_junit, args.evidence / 'linux-pytest.xml')
         archive = args.evidence / 'cuda-acceptance.tar.gz'
         evidence_asset(args.repository, args.release_tag, args.asset_id, args.evidence_sha256, archive)
         binary_sha256 = binary_hash(args.cpu / build['wheel'])
@@ -360,7 +390,7 @@ def main():
             'asset_id': args.asset_id, 'evidence_sha256': args.evidence_sha256,
             'core_binary_sha256': binary_sha256, 'cuda_binary_sha256': cuda_binary_sha256,
             'distributions': {n: sha256(args.cuda / n) for n in sorted(packages)},
-            'reports': reports}, indent=2) + '\n')
+            'cpu_regression': cpu_regression, 'reports': reports}, indent=2) + '\n')
         args.dist.mkdir(exist_ok=False)
         for name in packages:
             shutil.copyfile((args.cpu if name.startswith('tensor0-') else args.cuda) / name, args.dist / name)

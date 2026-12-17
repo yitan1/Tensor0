@@ -1,6 +1,19 @@
 name: CUDA build checks (no GPU execution)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tensor0-cuda12/**'
+      - 'crates/tensor0-py/build_helpers.rs'
+      - 'crates/tensor0-py/native/ffi/buffers.h'
+      - 'crates/tensor0-py/native/ffi/errors.h'
+      - 'crates/tensor0-py/native/layout/**'
+      - 'crates/tensor0-py/vendor/**'
+      - 'LICENSE'
+      - 'pyproject.toml'
+      - '.github/scripts/check_artifacts.py'
+      - '.github/workflows/cuda-build.yml'
   pull_request:
     paths:
       - 'src/**'
@@ -23,7 +36,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: cuda-build-${{ github.ref }}
+  group: cuda-build-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,16 +59,16 @@ jobs:
             --sha "$GITHUB_SHA" --run-id "$CANDIDATE_RUN_ID"
   build:
     needs: verify-candidate
-    if: always() && (github.event_name != 'workflow_dispatch' || needs.verify-candidate.result == 'success')
+    if: always() && (github.event_name == 'pull_request' || needs.verify-candidate.result == 'success')
     name: CUDA 12.9 / sm_80 / CPython 3.12 (compile and CPU smoke only)
     runs-on: ubuntu-24.04
     # Pin the glibc 2.28 / GCC 14 baseline; NVCC 12.9 supports GCC through 14.
-    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
+    container: &cuda_image quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
-    env:
+    env: &cuda_env
       CARGO_BUILD_JOBS: '1'
       TENSOR0_CUDA_ARCH: sm_80
       CUDA_HOME: /usr/local/cuda
@@ -71,7 +84,8 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ inputs.candidate_run_id }}
-      - name: Install pinned CUDA build components (no NVIDIA driver)
+      - &cuda_toolkit
+        name: Install pinned CUDA build components (no NVIDIA driver)
         run: |
           mkdir -p "$CUDA_HOME" "$CUDA_HOME/component-licenses" "$RUNNER_TEMP/cuda-toolkit"
           cd "$RUNNER_TEMP/cuda-toolkit"
@@ -92,7 +106,8 @@ jobs:
           COMPONENTS
           "$CUDA_HOME/bin/nvcc" --version
           "$CXX" --version
-      - uses: astral-sh/setup-uv@v8.3.2
+      - &cuda_uv
+        uses: astral-sh/setup-uv@v8.3.2
         with:
           version: "0.13.0"
           python-version: '3.12'
@@ -128,7 +143,8 @@ jobs:
         run: |
           uv build --no-sources --wheel --out-dir "$RUNNER_TEMP/cuda-raw-addon" \
             2>&1 | tee "$RUNNER_TEMP/addon-build.log"
-      - name: Repair the raw companion to the actual manylinux policy
+      - &repair_addon
+        name: Repair the raw companion to the actual manylinux policy
         run: |
           # Never exclude CUDA: the forwarder must eliminate that ELF dependency.
           auditwheel show "$RUNNER_TEMP"/cuda-raw-addon/*.whl
@@ -303,6 +319,27 @@ jobs:
             ${{ runner.temp }}/addon-build.log
           if-no-files-found: ignore
           retention-days: 14
+
+  push-compile:
+    name: CUDA 12.9 / sm_80 (companion only)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    container: *cuda_image
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env: *cuda_env
+    steps:
+      - uses: actions/checkout@v6
+      - *cuda_toolkit
+      - *cuda_uv
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile the companion directly from the checkout
+        run: uv build --no-sources --wheel crates/tensor0-cuda12 --out-dir "$RUNNER_TEMP/cuda-raw-addon"
+      - *repair_addon
+      - name: Check the repaired companion without installing the core
+        run: uv run --no-project --python 3.12 python .github/scripts/check_artifacts.py --cuda "$RUNNER_TEMP"/cuda-dist/tensor0_cuda12-*.whl
 
   candidate-abi-smoke:
     name: Exact CPU candidate + same addon / Python ${{ matrix.python }} (no GPU)

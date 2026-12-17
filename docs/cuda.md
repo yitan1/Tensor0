@@ -441,7 +441,9 @@ universal toolkit compatibility is implied by the optional build.
 
 ### Manual installed-wheel acceptance
 
-CUDA remains experimental. The released 0.4.1 pair passed this procedure;
+CUDA remains experimental. The released 0.4.1 pair passed both full CPU regression
+and GPU acceptance on the A100 host. For new candidates, full installed-wheel
+CPU regression runs on the Linux producer and the A100 host runs a CPU baseline;
 future candidates and source rebuilds require fresh exact-byte evidence. The core is built with maturin;
 the independent setuptools addon initially uses a raw **py3-none-linux_x86_64** tag, targeting
 `sm_80` by default; the candidate route repairs it to **manylinux_2_28_x86_64**.
@@ -476,8 +478,11 @@ non-release validation and do not contain the full core matrix.
 2. Verify both artifact hashes and provenance. Create an isolated CPython 3.12
    venv with CPU JAX/JAXLIB 0.11.2 and test dependencies provisioned separately.
    Install **only the exact Linux CPython 3.12 core wheel** named by `build-info.json`,
-   outside the checkout, and run full CPU regression
-   plus the baseline gate below. Retain logs and origin/version checks.
+   outside the checkout. For a release candidate, confirm the matching Linux 3.12
+   [CPU regression report](releasing.md#build-and-inspect-distributions) is available
+   from the CPU producer. Run the baseline gate below on the GPU host; do not repeat
+   the full suite there. For independent builds without matching evidence, run full
+   CPU regression separately. Retain logs and origin/version checks.
 3. Add only the exact companion wheel and compatible runtime/GPU JAX dependencies
    to that same environment; do not reinstall or rebuild the core. Verify the core
    binary SHA-256 remains unchanged. Published 0.1.0 is not an acceptable core.
@@ -501,7 +506,8 @@ and CPU/CUDA backends. GPU suites cover primitive/lifecycle, FFI boundary and
 bounded TensorMap tests. Reports preserve failures, logs/JUnit and driver/device
 information. Only `requires a CPU-only extension` and `requires CPU-only extension`
 skips are allowed; other skips fail. CPU smoke alone does not replace full CPU
-regression or establish GPU support. No remote driver change, paid GPU runner
+regression or establish GPU support. The hosted regression does not validate every
+CPU operation on the GPU host. No remote driver change, paid GPU runner
 or automatic GPU CI gate is part of this route.
 
 ### Optional source-native contracts
