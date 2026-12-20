@@ -44,6 +44,38 @@ def check_imports(path):
     return errors
 
 
+def imported_names(tree, relative):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield node.lineno, {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            package = relative.parts[:-node.level] if node.level else ()
+            module = '.'.join((*package, node.module)) if node.module else '.'.join(package)
+            yield node.lineno, {module} | {f'{module}.{a.name}' for a in node.names}
+
+
+def check_boundaries(root):
+    tests = root / 'tests'
+    modules = {'.'.join(p.relative_to(root).with_suffix('').parts)
+               for p in tests.rglob('*.py')
+               if p.stem.startswith('test_') or p.stem.endswith('_test')}
+    errors = []
+    for directory, other in ((tests, None), (root / 'benchmarks/standard', 'cross_backend'),
+                             (root / 'benchmarks/cross_backend', 'standard')):
+        for path in sorted(directory.rglob('*.py')):
+            relative = path.relative_to(root)
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            for line, names in imported_names(tree, relative):
+                if other is None:
+                    for name in sorted(names & modules):
+                        errors.append(f'{relative}:{line}: ARCH002: move shared helpers '
+                                      f'out of test module {name}.')
+                elif any(n.removeprefix('benchmarks.').split('.')[0] == other for n in names):
+                    errors.append(f'{relative}:{line}: ARCH003: benchmark suites must '
+                                  f'be independent; remove the import of {other}.')
+    return errors
+
+
 def check_repository(root):
     errors = []
     for name, limit in DOCUMENT_BUDGETS.items():
@@ -51,6 +83,7 @@ def check_repository(root):
     for path in sorted((root / 'src/tensor0').rglob('*')):
         if path.suffix in {'.py', '.pyi'}:
             errors.extend(check_imports(path))
+    errors.extend(check_boundaries(root))
     return errors
 
 

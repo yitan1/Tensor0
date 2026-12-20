@@ -11,7 +11,9 @@ DOC_FILES = {'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CITATION.cff', 'mk
 
 def requires_cpu(paths):
     # Unknown paths are build/test inputs until explicitly reviewed otherwise.
-    return not paths or any(not (path.startswith('docs/') or path in DOC_FILES)
+    # tests/test_public_api.py reads this inventory, even on a docs-only edit.
+    return not paths or any(path == 'docs/api.md' or
+                            not (path.startswith('docs/') or path in DOC_FILES)
                             for path in paths)
 
 

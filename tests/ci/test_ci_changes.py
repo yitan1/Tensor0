@@ -15,6 +15,7 @@ spec.loader.exec_module(changes)
 
 @pytest.mark.parametrize('paths', [
     ['docs/cuda.md'], ['docs/assets/diagram.svg', 'mkdocs.yml'],
+    ['docs/old-api.md', 'docs/api.md\n', 'docs/sub/api.md'],
     ['README.md', 'CHANGELOG.md', 'CONTRIBUTING.md'], ['docs/a\nb.md'],
     ['CITATION.cff'], ['CITATION.cff', 'docs/installation.md', 'CHANGELOG.md'],
 ])
@@ -25,7 +26,7 @@ def test_documentation_only(paths):
 @pytest.mark.parametrize('path', [
     'src/tensor0/__init__.py', 'crates/tensor0-py/native/ffi/copy.cc',
     'tests/ci/test_ci_changes.py', 'examples/basic_usage.py', 'benchmarks/standard/run.py',
-    'pyproject.toml', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'unknown.md',
+    'pyproject.toml', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'unknown.md', 'docs/api.md',
     '.github/workflows/ci.yml', '.github/scripts/ci_changes.py',
 ])
 def test_unknown_or_code_paths_require_full_ci(path):
@@ -62,6 +63,7 @@ def test_earlier_code_in_multi_commit_push_is_not_ignored(monkeypatch):
     b'src/old.py\0docs/new.md\0',  # Code renamed into docs.
     b'docs/old.md\0src/new.py\0',  # Docs renamed into code.
     b'src/deleted.py\0',
+    b'docs/api.md\0docs/renamed.md\0',  # The public inventory is a test input.
 ])
 def test_renames_and_deletions_require_cpu(monkeypatch, paths):
     monkeypatch.setattr(changes.subprocess, 'check_output', lambda command: paths)

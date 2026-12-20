@@ -696,16 +696,6 @@ def test_tensorkit_adapter_uses_fixed_compiled_contraction_kernels():
     assert "validated_topology_name(topology)" in source
 
 
-def test_cross_backend_does_not_import_standard_suite():
-    sources = [
-        path.read_text(encoding="utf-8")
-        for path in CROSS_BACKEND_ROOT.rglob("*.py")
-    ]
-
-    assert all("benchmarks.standard" not in source for source in sources)
-    assert all("standard._" not in source for source in sources)
-
-
 def test_sampling_plan_protocol_and_backend_counts(monkeypatch):
     workloads = list(load_workloads().values())[:2]
     plan = {w['id']: i + 2 for i, w in enumerate(workloads)}
