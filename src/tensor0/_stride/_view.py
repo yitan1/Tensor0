@@ -254,7 +254,8 @@ class StridedView:
             if not isinstance(index, slice):
                 raise TypeError(f"StridedView index[{axis}] must be int or slice")
             start, stop, step = index.indices(size)
-            extent = len(range(start, stop, step))
+            # Integer ceiling division: len(range(...)) is limited to Py_ssize_t.
+            extent = max(0, -((start - stop) // step))
             if extent:
                 offset += start * stride
             sizes.append(extent)

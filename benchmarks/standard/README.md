@@ -1,49 +1,9 @@
 # Tensor0 Standard Benchmarks
 
 This suite contains reproducible Tensor0 performance-regression benchmarks.
-`python -m benchmarks.standard` is its scenario-runner entry point; workload
-ownership follows Tensor0 operation domains:
-
-- `linalg/` owns TensorMap composition, compact SVD, and their focused JAX and
-  Trivial-path execution variants.
-- `transforms/` owns permutation, repartition, and twist, including rank-4
-  Trivial paths and cold/cached transformer diagnostics.
-- `contractions/` owns every contraction workload:
-  - `primitives/` covers `tensortrace` and `tensorcontract`, including their
-    Trivial eager and JIT paths.
-  - `api_networks/` covers small named, `ncon`, disconnected, JIT, and gradient
-    workloads.
-  - `tensor_networks/` keeps the fixed MPO, PEPO, and MERA matrix.
-- `diagnostics/` owns cache-controlled layout construction and private
-  strided-index builders.
-- `_inputs.py` provides shared deterministic space and tensor construction.
-- `_specs.py` defines workloads, execution modes, profiles, and their
-  materialization into runnable scenarios.
-- `_runner.py` provides scenario selection, timing, CLI, and result
-  serialization.
-
-Parameter-driven workload modules keep definitions in `cases.py`. Scalable
-matrices live in the adjacent `params.toml`; fixed implementation diagnostics
-stay in code so they cannot be mistaken for standard scaling cases. The runner
-retains `tensor_networks` as a separate selection group even though it is
-physically nested under `contractions`, allowing macro workloads to run
-independently.
-Parameter files use Tensor0-native lowercase values such as `float64`,
-`complex128`, `trivial`, `z2`, `u1`, and `su2`, with `dtype`/`dtypes`,
-`sector`, and `dimensions` as the common field vocabulary.
-
-Every registered scenario is assembled through one model:
-
-```text
-WorkloadSpec(operation/topology, sector, dtype, dimensions)
-    × ExecutionSpec(eager, cold, JIT compile, cached JIT, gradient)
-    × ScenarioProfile(quick, full-only, explicit-only)
-    → Scenario
-```
-
-Domain modules describe the operation and inputs. `_specs.py` alone owns
-warmup, cold-cache, JIT compilation, cached execution, and gradient execution
-behavior, so adding an execution axis does not duplicate domain workloads.
+Keep scalable workload parameters separate from fixed diagnostics. Add an
+execution mode in [the shared scenario specs](_specs.py) rather than duplicating
+the domain workloads.
 
 ## Retained snapshot
 
@@ -53,15 +13,8 @@ workstation**, not an interference-free formal baseline. It records the loaded
 `333de65` native artifact, not unbuilt workspace native changes; successful
 timing is not numerical validation.
 
-Use these fixed filenames and keep date, revision, loaded artifact identity,
-environment, worker/affinity policy and limitations inside the report and JSON.
-Publication-only annotations belong in top-level `publication_metadata`;
-runner fields, samples and as-run provenance remain unchanged. No timestamp
-directories or results index are required. Commands below writing these paths
-overwrite the retained snapshot; review metadata before publishing a replacement.
-Historical comparisons and diagnostics belong under `local/benchmarks/`,
-without public report dependencies on private files. See the
-[shared publication convention](../README.md#retained-results).
+Commands writing to these paths **overwrite the retained snapshot**. Review
+the [publication convention](../README.md#retained-results) before replacement.
 
 ## Running benchmarks
 
@@ -98,52 +51,10 @@ change CUDA execution. Record the queried native limit and actual loaded
 extension identity alongside results; successful timing is not numerical
 validation.
 
-Without `--quick`, the default run includes `quick` and `full-only` scenarios.
-Scenarios marked `explicit-only` run only when selected by id. An explicit
-`--scenario` selection overrides profile-based scenario selection:
-
-```sh
-uv run python -m benchmarks.standard \
-  --scenario internal.strided_indices.rank2_noncontiguous \
-  --warmup 0 \
-  --repeat 1 \
-  --json
-```
-
-The suite contains 132 standard eager cases: 40 linalg, 4 transform, and 88
-tensor-network cases. Focused sector, cache, contraction, JIT, and diagnostic
-extensions bring the registry to 203 scenarios. `--quick` selects 32 smoke
-scenarios; the default selects 105 quick and full scenarios; `--all` selects
-the complete registry. The standard functional permutation inputs are 32 MiB;
-because the input stays live while a distinct output is allocated, their
-minimum logical live-data boundary is 64 MiB before backend temporaries. Large
-tensor-network cases can require substantially more memory, so check available
-memory before using `--all`:
-
-```sh
-uv run python -m benchmarks.standard --all \
-  --json-output benchmarks/standard/results/results.json
-```
-
-Use `--group` to select a benchmark domain without spelling every scenario id:
-
-```sh
-uv run python -m benchmarks.standard --all --group linalg --json
-uv run python -m benchmarks.standard --all --group transforms --json
-uv run python -m benchmarks.standard --all --group contractions --json
-uv run python -m benchmarks.standard --all --group tensor_networks --json
-uv run python -m benchmarks.standard --all --group diagnostics --json
-```
-
-Write reproducible reports with `--json-output` and `--markdown`:
-
-```sh
-uv run python -m benchmarks.standard \
-  --all \
-  --group contractions \
-  --json-output benchmarks/standard/results/results.json \
-  --markdown benchmarks/standard/results/report.md
-```
+Use `uv run python -m benchmarks.standard --help` for selection and output
+options. Check available memory before using `--all`: functional permutations
+keep both input and output live, and large tensor-network cases can require
+substantially more memory.
 
 ## Measurement boundary
 

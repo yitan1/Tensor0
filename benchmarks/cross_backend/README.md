@@ -6,36 +6,12 @@ performance-regression suite; Tensor0 is only one backend adapter. Comparisons
 are auxiliary and run as needed. The costly full matrix is not a normal CI or
 release gate; retained snapshots do not describe current HEAD.
 
-The comparison model is:
-
-```text
-NeutralWorkload × Backend × MeasurementPolicy → ComparisonResult
-```
-
-## Ownership
-
-- `workloads/*.toml` is the only source of mathematical workload definitions.
-- `profiles.toml` selects official workload/backend matrices and timing counts.
-- `protocol.schema.json` defines the versioned cross-language message format.
-- `_protocol.py` normalizes and validates workloads and backend messages.
-- `_orchestrator.py` runs isolated backend processes and pairs results.
-- `_report.py` renders backend-neutral reports.
-- `_plot.py` renders backend-neutral small-multiple latency plots.
-- `backends/` translates normalized requests into each library's public API.
-
-The suite does not import any module from `benchmarks.standard`. In particular,
-its Tensor0 adapter constructs inputs independently and calls only Tensor0's
-public API.
+Adapters build their inputs from the [normalized protocol](protocol.schema.json),
+not from another suite's fixtures. Use each library's public operations.
 
 ## Running
 
-List the stable workload, profile, and backend names:
-
-```sh
-uv run python -m benchmarks.cross_backend --list-workloads
-uv run python -m benchmarks.cross_backend --list-profiles
-uv run python -m benchmarks.cross_backend --list-backends
-```
+Use `uv run python -m benchmarks.cross_backend --help` for selection options.
 
 Run the paired smoke profile:
 

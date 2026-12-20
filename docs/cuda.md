@@ -297,114 +297,18 @@ addon installation left accepted core bytes unchanged. Historical 0.2.0 also
 passed its own bounded acceptance. Neither release establishes compatibility
 beyond the documented matrix or a performance guarantee.
 
-CUDA lowering calls native semantic preparation before emitting compact i64
-metadata. All five operations use the validated semantic result as the host
-attribute and a mechanically packed owner/fiber view of those same prepared
-records as the XLA-owned device constant. Reduction retains explicit roles in its host protocol;
-its unsigned extents and signed strides retain their i64 bit patterns in the
-device view. Constants remain i64 even when JAX x64 is disabled.
-There is no per-element index table or native device cache. The internal FFI ABI
-requires device operand contents to match the semantic host attribute through
-the native packer; use stride primitives rather than hand-crafted FFI calls.
+Use stride primitives rather than hand-crafted FFI calls. The host attribute
+and the XLA-owned device constant must describe the **same** layout. Apply
+transformations before encoding either one; never infer Reduction axis roles
+from zero strides. Keep i64 metadata even when JAX x64 is disabled.
 
-The native CUDA implementation separates three responsibilities:
+Executable state owns immutable host metadata, not invocation buffers, device
+pointers or streams. Check aliases and buffer sizes before writing. Kernels
+may outlive the host call, so they must not retain pointers into host state.
+Asynchronous errors can surface at a later JAX synchronization.
 
-- `crates/tensor0-cuda12/native/cuda/*.cu` adapts the XLA FFI call, validates metadata and invocation
-  buffers, and contains exceptions at the call boundary.
-- `crates/tensor0-cuda12/native/cuda/execute/` owns CUDA scheduling, output initialization, coefficient
-  dispatch and ordered kernel launches.
-- `crates/tensor0-cuda12/native/cuda/kernels/` implements device address traversal and numerical work.
-
-Both backends use `crates/tensor0-py/native/layout/descriptor.{h,cc}` for descriptor decoding and
-semantic validation. Reduction records compose an address layout with explicit
-axis roles; roles are never inferred from zero strides. Native lowering preparation
-validates the complete original protocol before transforming or encoding it.
-Preparation uses the previous CPU stable locality order, fuses adjacent axes
-contiguous in both address views in first-axis-fastest order, then sorts again
-and removes nonempty singleton axes. Repeated preparation after rank reduction
-makes the canonical descriptor idempotent when removed axes change stride ranks.
-Reduction permutes explicit roles with each axis and fuses only equal roles;
-roles are never inferred from zero destination strides. Empty records, storage
-sizes, offsets, semantic indices, record order and coefficient mapping remain
-intact. Address fused extents stay within the signed V1 protocol; Reduction
-retains unsigned extents. Ignored reduction-axis output strides are canonicalized in the host semantic
-metadata and the derived device execution view. Sorting can change the
-floating-point contribution order; correctness is checked against the numerical
-contract, not a former GPU bitwise traversal order.
-CPU preparation calls the same shared functions and stores their normalized
-records in immutable `PreparedState`; Reduction fuses role-aware records before
-projecting their address layouts. CPU and CUDA therefore share canonical prepared
-records, though CPU row traversal, blocking and partial-sum trees still differ
-from CUDA execution and do not guarantee bitwise equality. CPU Copy/Update may
-reorder independent map iterations within private execution plans without changing
-the canonical prepared records. CUDA Copy, Update,
-Accumulation and Dot validate the supplied semantic host attribute at FFI
-instantiate and store decoded records, element counts and the expected device
-operand length in separate immutable host states owned by the executable.
-Copy and Update retain the combined block count, while Accumulation and Dot
-retain per-record owner/fiber schedules. Update stores each record's identity-mapping
-predicate; Accumulation stores the static mapping from records to coefficient
-operands and scratch capacity, retaining empty records. Dot also stores its
-conjugation mode and static scratch capacity. Reduction stores its scratch
-capacity alongside its explicit-role map/fiber schedule. Actual aliases,
-coefficient buffer types/shapes and operand counts remain invocation checks.
-Reduction keeps explicit-role map/fiber schedules and sparse coefficient mapping in immutable executable-owned host state. Neither
-backend independently transforms the canonical prepared layout. CPU Update
-alias validation compares logical addresses and ignores unused singleton strides
-for nonempty records, as CUDA Update does.
-Buffer-byte and alias checks in `native/ffi/buffers.h` remain invocation-boundary
-checks, separate from static descriptor semantics.
-
-CUDA executors use the XLA stream, independently of CPU executors and their
-thread pool. All five CUDA host states contain no device pointers or stream
-resources; their destructors neither free device memory nor synchronize. Launched kernels use
-value arguments and the XLA-owned device descriptor, not host state pointers.
-Actual buffer shapes, batch products, byte sizes and alias relationships are still
-checked on every call before any writes. No native device cache is introduced.
-Every layout transform must update the authoritative preparation result
-before host and device encoding; changing host records alone is insufficient.
-
-After validating host metadata and buffer relationships, Dot and Reduction
-zero output. Accumulation can skip the separate zero fill when a grouped
-launch writes every output starting from positive zero; otherwise it clears
-output first. Copy skips zeroing when one injective
-record fully covers output; Update skips copying base to a distinct output in
-that case. Otherwise Copy zeroes output and Update copies base when needed.
-For indexed Copy, Update or Accumulation, the native packer adds two i64 words per
-record to the XLA-owned device descriptor: an exclusive block end and a record
-cursor. The kernel locates each block by binary search, skipping empty records.
-Grid x spans the blocks for one batch, splitting launches only at the CUDA x
-dimension limit. Grid y distributes flattened batch work without rebuilding the
-index, allowing one block to process several batches of a short record.
-Each indexed block uses one warp (32 threads). The grid is still sized in
-units of 256 elements, with a grid-stride loop covering longer records.
-A single record uses the original unindexed kernel. No extra device
-operand is required. Rebuild the core and CUDA companion together: the new
-Copy, Update and Accumulation instantiation symbols prevent registration with
-a companion that expects the old packed layout. The semantic host descriptor
-is unchanged. This grouping requires disjoint destinations across records, as
-specified by the producer contract; native does not validate cross-record
-disjointness. Update still copies the base before writes when needed and retains
-its typed per-batch coefficient and zero/no-read semantics. Ungrouped
-Accumulation and Reduction choose sequential owner or shared parallel partial/finish execution
-per record. Dot uses the same sequential kernel for a single contribution, and
-the parallel fiber strategy for longer records; single-chunk fibers write
-directly to output. Overlapping Accumulation, Reduction and Dot retain ordered
-per-record launches; grouped blocks need no ordering across disjoint records.
-All launches use the XLA-provided stream.
-Update, Accumulation and Reduction read coefficients on device. No handler reads device data on host or allocates
-device memory per
-call, and none synchronizes. Immediate launch errors are reported by the handler;
-asynchronous errors may surface at a later JAX synchronization. Ordered launches
-preserve overlapping-record Accumulation/Reduction semantics, but do not relax
-Copy/Update destination disjointness requirements. The native packer maps
-Copy/Update axes to output owners, Dot axes to a single owner's fiber, and
-Accumulation/Reduction axes to their validated owner/fiber groups. The two
-device address lanes denote source/output for Copy, Update, Accumulation and
-Reduction and left/right inputs for Dot; Dot's output is the batch scalar.
-Reduction retains explicit roles in its semantic descriptor and zeros ignored
-fiber output strides before packing. The CUDA device descriptor format is
-internal to the lowering/FFI boundary.
+The producer, not native validation, guarantees disjoint writes across map
+records. Do not group overlapping accumulations: record order is significant.
 
 ## Reproducible CUDA execution diagnostic
 
@@ -420,26 +324,10 @@ diagnostic, not a cross-backend or cross-device performance ranking.
 
 ## Testing
 
-The bounded public TensorMap matrix is in `tests/tensor/test_cuda_integration.py`.
-It has explicit CPU/CUDA parametrization, so CPU-only runs execute substantive
-CPU cases rather than skipping the entire module. The matrix fixes JAX matmul
-precision to `highest` without changing Tensor0 runtime defaults.
-
-Primitive GPU integration tests are in `tests/stride/jax/cuda/test_copy.py`,
-`tests/stride/jax/cuda/test_update.py`,
-`tests/stride/jax/cuda/test_accumulation.py`, `tests/stride/jax/cuda/test_dot.py`,
-`tests/stride/jax/cuda/test_reduction.py`. Standalone native CUDA contracts live
-in `tests/stride/native/cuda/`, separate from JAX GPU integration. Tests requiring
-native GPU support skip without a installed matching addon/device. The standalone
-Copy/Update/Accumulation/Dot/Reduction contracts instead need an existing toolkit/device, accept
-`NVCC`,
-`CUDA_HOME` and `TENSOR0_CUDA_ARCH` (default `sm_80`), and exercise actual buffer
-alias rejection and stream dependency ordering. A skip is not a validation pass.
-
-Run against an isolated core/addon candidate pair, and run CPU stride regressions
-with CPU placement separately. Registration/build tests cover CPU-only and
-requested-but-unavailable configurations. No speedup, sanitizer validation or
-universal toolkit compatibility is implied by the optional build.
+The TensorMap integration suite runs CPU cases even without a GPU. To verify
+CUDA execution, use the installed pair below and run CPU regressions separately.
+Source-native contracts require a toolkit and device. A skip is not evidence of
+device execution.
 
 ### Manual installed-wheel acceptance
 
@@ -447,34 +335,16 @@ CUDA remains experimental. For 0.4.2, the Linux producer ran the installed-wheel
 CPU regression. The A100 host ran the CPU baseline and GPU acceptance in the
 same environment, adding the companion only after the CPU baseline passed.
 Future candidates and source rebuilds require fresh exact-byte evidence.
-The core is built with maturin;
-the independent setuptools addon initially uses a raw **py3-none-linux_x86_64** tag, targeting
-`sm_80` by default; the candidate route repairs it to **manylinux_2_28_x86_64**.
-Build each wheel from its own extracted sdist outside the checkout. See
-[development.md](development.md#optional-cuda-stride-build) for the source build
-and the [CUDA build workflow](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/cuda-build.yml)
-for the digest-pinned glibc 2.28 / GCC 14 baseline and SHA-256-verified CUDA
-12.9.1 components (NVCC 12.9.86, cudart 12.9.79, CCCL 12.9.27).
-The 11 local SDK-typed forwarders use the verified pip runtime by explicit
-`RTLD_NOLOAD`/`dlsym`, with no CUDA ELF dependency. The loader preflights every
-required symbol and validates native status/runtime identity before registration.
-Constructor failures require restart; missing-runtime preflight remains retryable.
-Auditwheel repairs the raw addon without exclusions. No NVIDIA libraries are
-bundled and the linker adds no RPATH. The production artifact still requires
-actual repair, ELF inspection and exact-pair CPU/GPU acceptance. Final publication is unified with the original CPU producer artifacts, without
-rebuilding them. Configured workflows are not successful run evidence.
+See [source builds](development.md#optional-cuda-stride-build) and
+[artifact acceptance](releasing.md#accept-the-installed-artifacts).
+A missing runtime can be fixed before retrying registration; after a companion
+constructor failure, restart the process.
 
-A final manual `tensor0-cuda-build-<sha>` reuses all nine core distributions
-(eight Linux/macOS wheels and one shared sdist) and adds the repaired Linux addon
-wheel and sdist: eleven distributions, `SHA256SUMS`, and
-`build-info.json` with `wheel`/`sha256` for the core and
-`cuda_wheel`/`cuda_sha256` for the addon, source commit and toolchain provenance.
-Rebuilding or repackaging requires new exact-byte acceptance; version equality
-is not provenance. Complete the [licensing review](releasing.md#cuda-distribution-licensing)
-before any proposed public release. macOS core wheels accompany the candidate
-but are not CUDA inputs; never install the addon on macOS or select a core using
-an ambiguous `cp312-cp312-*.whl` glob. Path-filtered PR compile artifacts remain
-non-release validation and do not contain the full core matrix.
+Use the manual candidate's `build-info.json` to select both wheels. Never use
+a bare `cp312-cp312-*.whl` glob: the same artifact includes macOS wheels.
+Check the actual ELF repair and complete the
+[licensing review](releasing.md#cuda-distribution-licensing). Repacking or
+rebuilding either wheel invalidates prior evidence.
 
 1. Check GPU/CPU/memory occupancy; do not disturb other workloads. Use a new
    independent run directory and a clean checkout of the exact source commit.
@@ -502,16 +372,10 @@ non-release validation and do not contain the full core matrix.
     --build-info /absolute/build-info.json --output /absolute/gpu-reports
 ```
 
-The offline gate performs no install/build/network actions. It binds BOTH wheel
-hashes to installed `direct_url.json`, clean source commit, package origins,
-matching distribution/native versions, unchanged core binary hash, CPU baseline
-and CPU/CUDA backends. GPU suites cover primitive/lifecycle, FFI boundary and
-bounded TensorMap tests. Reports preserve failures, logs/JUnit and driver/device
-information. Only `requires a CPU-only extension` and `requires CPU-only extension`
-skips are allowed; other skips fail. CPU smoke alone does not replace full CPU
-regression or establish GPU support. The hosted regression does not validate every
-CPU operation on the GPU host. No remote driver change, paid GPU runner
-or automatic GPU CI gate is part of this route.
+Retain both reports, logs and JUnit files for
+[review](releasing.md#manual-evidence-transport-and-review). CPU smoke does not
+replace full CPU regression or establish GPU support. Conversely, hosted CPU
+regression is not a full CPU run on the GPU host.
 
 ### Optional source-native contracts
 

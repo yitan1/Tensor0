@@ -24,35 +24,20 @@ Reviewers should check scope and acceptance-standard changes first, then inspect
 regression tests and the main implementation path. Passing CI does not establish
 that an abstraction is necessary or that the code is maintainable.
 
-Run the lightweight maintenance gate with
-`.venv/bin/python .github/scripts/check_maintenance.py`.
-Its entry-document budgets live in that script; detailed public documentation
-belongs in `docs/`. It also checks static Python imports in `src/tensor0/`,
-including stubs, for dependencies on tests, examples, benchmarks and private
-local code. Dynamic imports and filesystem access still require review.
+Static checks cannot establish that dynamic imports or filesystem access
+respect package boundaries. Review those separately.
 
 ## Development and verification
 
-The [development guide](docs/development.md) is the detailed source of truth for
-local setup, native build profiles, compiler-job memory budgeting, CUDA opt-in,
-test ownership and focused test commands. Start with its
-[Local Setup](docs/development.md#local-setup) and
-[Verification](docs/development.md#verification) sections rather than duplicating
-an environment here. [Installation](docs/installation.md) lists build
-prerequisites; [Support](docs/support.md) defines the supported numerical baseline.
+Follow [local setup](docs/development.md#local-setup),
+[verification](docs/development.md#verification) and the
+[strict documentation build](docs/development.md#documentation-site).
+For packaging changes, use the [installed-artifact checklist](docs/releasing.md);
+an editable install is not distribution validation.
 
-Before requesting review:
-
-- Run the affected test owners and the complete verification set documented in
-  the development guide. Report failures and skipped device tests honestly.
-- Keep public exports consistent with the [API inventory](docs/api.md), and
-  update usage examples and `CHANGELOG.md` under `Unreleased` for user-facing
-  changes. Describe migrations when changing the pre-1.0 API.
-- Build documentation with the guide's
-  [strict MkDocs command](docs/development.md#documentation-site).
-- For packaging changes, follow the
-  [installed-artifact acceptance checklist](docs/releasing.md); an editable
-  development install is not distribution validation.
+For user-facing changes, update examples and `CHANGELOG.md` under `Unreleased`.
+Include migration advice for API changes. See the [API inventory](docs/api.md)
+and [supported numerical baseline](docs/support.md).
 
 Use English for public documentation and code comments. Include exact test
 commands and environment details in the pull request; do not claim unexecuted

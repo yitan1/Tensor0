@@ -12,17 +12,6 @@ comparisons are auxiliary, run as needed; the costly full matrix is not a normal
 CI or release gate. Retained results are selected snapshots, not measurements
 of current HEAD.
 
-The suites do not share workload definitions, inputs, runners, parameters, or
-result models:
-
-```text
-standard:
-    WorkloadSpec × ExecutionSpec × ScenarioProfile → Scenario
-
-cross_backend:
-    NeutralWorkload × Backend × MeasurementPolicy → ComparisonResult
-```
-
 Run them as Python modules from the repository root:
 
 ```sh
@@ -50,11 +39,9 @@ round statistics and scalar-check summaries; complete as-run responses and
 per-round scalar pairs are retained privately. Standard results remain an
 independent local Ryzen snapshot, unchanged.
 
-Standard uses `results/report.md` and `results/results.json`. Cross-backend uses
-`results/{cpu-1t,cpu-4t,cpu-8t}/{report.md,results.json,latency.svg}` and a concise
-`results/report.md` configuration overview. Do not add dated/source-SHA
-subdirectories. Separate configurations are not controlled scalability comparisons
-unless remeasured with a paired policy. Keep date, source revision,
+Use stable configuration paths, not date or revision directories. Separate
+configurations are not controlled scalability comparisons unless remeasured
+with a paired policy. Keep date, source revision,
 dirty-tree state, loaded native artifact identity, environment, worker/affinity
 policy, validation and limitations inside the report and JSON. Publication-only
 machine-readable annotations belong in top-level `publication_metadata`;

@@ -10,7 +10,7 @@ from math import ceil, factorial, isfinite, log
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from typing import Any, TypeGuard
 
 
 SCHEMA_VERSION = 1
@@ -54,6 +54,15 @@ def _integer(value: object, context: str, *, minimum: int = 0) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
         raise ProtocolError(f"{context} must be an integer >= {minimum}")
     return value
+
+
+def _finite_number(value: object) -> TypeGuard[int | float]:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:  # JSON integers can exceed the float range.
+        return False
 
 
 def _string_list(value: object, context: str) -> list[str]:
@@ -623,13 +632,14 @@ def validate_backend_response(
     request: Mapping[str, Any],
 ) -> dict[str, Any]:
     response = _object(payload, "backend response")
-    if response.get("schema_version") != SCHEMA_VERSION:
+    version = _integer(response.get("schema_version"), "backend response.schema_version")
+    if version != SCHEMA_VERSION:
         raise ProtocolError("backend response uses an unsupported schema_version")
     if response.get("message_type") != "benchmark_response":
         raise ProtocolError("backend response has an invalid message_type")
     if response.get("run_id") != request.get("run_id"):
         raise ProtocolError("backend response run_id does not match the request")
-    if response.get("round") != request.get("round"):
+    if _integer(response.get("round"), "backend response.round") != request.get("round"):
         raise ProtocolError("backend response round does not match the request")
     backend = _object(response.get("backend"), "backend response.backend")
     if backend.get("name") != expected_backend:
@@ -657,7 +667,7 @@ def validate_backend_response(
         ):
             raise ProtocolError(f"{context}.workload_hash does not match")
         status = result.get("status")
-        if status not in {"ok", "error"}:
+        if status not in ("ok", "error"):
             raise ProtocolError(f"{context}.status must be ok or error")
         if status == "ok":
             expected_repeat = request["measurement"].get("repeat_by_workload", {}).get(
@@ -665,20 +675,16 @@ def validate_backend_response(
             )
             samples = _list(result.get("samples_ms"), f"{context}.samples_ms")
             if len(samples) != expected_repeat or not all(
-                isinstance(sample, (int, float))
-                and not isinstance(sample, bool)
-                and isfinite(float(sample))
-                and sample > 0
-                for sample in samples
+                _finite_number(sample) and sample > 0 for sample in samples
             ):
                 raise ProtocolError(
-                    f"{context}.samples_ms must contain {expected_repeat} "
-                    "finite positive samples"
+                    f"{context}.samples_ms must contain the requested number "
+                    "of finite positive samples"
                 )
             output = _object(result.get("output"), f"{context}.output")
             for component in ("real", "imag"):
                 value = output.get(component)
-                if not isinstance(value, (int, float)) or not isfinite(float(value)):
+                if not _finite_number(value):
                     raise ProtocolError(f"{context}.output.{component} must be finite")
         else:
             _string(result.get("error"), f"{context}.error")

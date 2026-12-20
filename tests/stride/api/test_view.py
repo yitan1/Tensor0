@@ -304,10 +304,37 @@ def test_invalid_view_transforms(method, args, error) -> None:
         getattr(view, method)(*args)
 
 
-def test_singleton_slice_stride_overflow() -> None:
-    view = StridedView(jnp.ones(1), (1,), (INT64_MAX,), 0)
+@pytest.mark.parametrize("selection,extent", [
+    (slice(None), UINT64_MAX),
+    (slice(None, None, -1), UINT64_MAX),
+    (slice(None, None, 2), 1 << 63),
+    (slice(-2, None, -3), (UINT64_MAX + 1) // 3),
+    (slice(1, 4, -1), 0),
+])
+def test_subview_of_uint64_broadcast_axis(selection, extent) -> None:
+    view = StridedView(jnp.arange(5), (UINT64_MAX, 3), (0, -1), 4)
+    result = view.subview(selection, -1)
+    assert result.data is view.data
+    assert result.sizes == (extent,)
+    assert result.strides == (0,)
+    assert result.offset == (2 if extent else view.offset)
+    if extent:
+        assert result.subview(-1).offset == 2
+
+
+def test_uint64_broadcast_index_bounds() -> None:
+    view = StridedView(jnp.ones(1), (UINT64_MAX,), (0,), 0)
+    assert view.subview(-UINT64_MAX).offset == 0
+    for index in (UINT64_MAX, -UINT64_MAX - 1):
+        with pytest.raises(IndexError, match="out of bounds"):
+            view.subview(index)
+
+
+@pytest.mark.parametrize("stride,step", [(INT64_MAX, 2), (INT64_MIN, -1)])
+def test_singleton_slice_stride_overflow(stride, step) -> None:
+    view = StridedView(jnp.ones(1), (1,), (stride,), 0)
     with pytest.raises(ValueError, match="subview stride exceeds int64"):
-        view.subview(slice(None, None, 2))
+        view.subview(slice(None, None, step))
 
 
 def test_jitted_view_permute_and_rebind() -> None:

@@ -144,105 +144,29 @@ releases require fresh evidence while CUDA retains its experimental scope.
 
 ## Build and inspect distributions
 
-The [artifact workflow](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/artifacts.yml)
-is an artifact-only validation route, not PyPI publishing. The current **0.4.2**
-wheel matrix is ordinary CPython **3.12–3.15** on both Linux x86_64 CPU
-(manylinux_2_28, glibc >=2.28) and macOS **15+ ARM64 CPU**
-(`macosx_15_0_arm64`, not universal2); free-threaded builds are excluded.
-Hosted macOS 15 acceptance passed for **0.4.2**, separately from historical
-0.2.0.
-Verify this matrix anew for each release. Wheels must be built from the extracted
-sdist, inspected and tested in isolated installed environments. Consult the
-actual workflow configuration, run logs and artifacts: a target matrix is not
-an assertion that hosted jobs have passed. Smoke checks do not replace the full
-CPU suite or validate CUDA, other architectures or untested Python wheel ABIs.
+Dispatch the [artifact workflow](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/artifacts.yml)
+on `main`. Keep the run ID, candidate commit and `tensor0-dist-<sha>`
+(one shared core sdist, eight wheels and checksums). This does not publish.
+Review the workflow **at the candidate commit** and its actual job results.
+The intermediate Python ABIs get bounded compatibility tests, not the full
+endpoint suites. Rust and standalone C++ contracts run once per platform.
 
-Candidate preparation is manual on `main`. The target workflow assembles one sdist,
-eight interpreter/platform-specific wheels and `SHA256SUMS` into
-`tensor0-dist-<sha>`, where `<sha>` is the full candidate commit hash. It does
-not create tags or publish.
+Keep the Linux 3.12 producer's `linux-pytest.xml` from
+`tensor0-linux-tests-3.12-<sha>`. It must cover the exact wheel used for GPU
+acceptance. A local smoke test or a report from another run cannot replace it.
+If daily CI skipped the CPU jobs, dispatch [full CI](development.md#daily-ci-triggers-and-required-checks)
+on `main` at the candidate commit.
 
-The Linux job builds the single shared core sdist once. All eight wheel jobs
-consume those exact source bytes; the four macOS jobs extract outside the checkout
-and use a fresh native target with no cache, `/usr/bin/clang++`, a 15.0 deployment
-target and one Cargo build slot. Native ARM64 Python/Rust, macOS 15, matching
-FFI headers, Mach-O architecture, wheel metadata, installed origin, wheel and
-native payload hashes, native CPU availability and pinned runtime are checked.
-All eight ABIs run public smoke/examples against the original non-editable
-wheel, with pinned native CPU FFI availability, installed origin, wheel hash and
-native payload equality checked. On each platform, Python 3.12 and 3.15 run the
-full installed-wheel Python suite (excluding only the standalone C++ contract
-file). Python 3.13 and 3.14 run bounded existing copy, update, reduction, dot and
-accumulation JIT/AD contracts instead; their wheel jobs remain mandatory.
-macOS Rust core and standalone C++ contracts run once on 3.12. Linux Rust
-workspace and standalone C++ contracts run once in required same-commit CI.
-
-Linux 3.12 and 3.15 upload `linux-pytest.xml` separately as
-`tensor0-linux-tests-<python>-<sha>`. The suite name records the source SHA,
-CPU workflow run ID and tested wheel SHA-256. Publication requires the 3.12
-report from that exact producer run, matching the Linux wheel used for GPU
-acceptance. The verifier rejects errors, failures, duplicate IDs, missing core
-test groups and fewer than 7,000 passing cases (excluding skips and subtests).
-The verified XML and its digest are retained with the release evidence, never
-in a distribution. Older candidates without this report cannot use this workflow.
-
-No CUDA extra is installed on macOS. Serial compilation can still exceed hosted
-runner memory; configuration alone is not a successful run.
-
-For code/test/build changes or manual CI dispatch, daily Linux CI runs full
-Python tests on 3.12 and 3.15, retaining all build-check files on both interpreters:
-these include Python-driven packaging and metadata checks, not just
-platform-independent compiler checks. Rust/C++ contracts run
-only on the baseline interpreter; blocking Pyright uses Python 3.12.
-macOS remains a manual/release gate, not an additional daily build matrix.
-No numerical cases or tolerances are removed or relaxed. Documentation-only
-pushes and PRs use a light CI classification/result gate and strict documentation
-check without native builds or Pyright; their skipped CPU jobs do not count as
-release evidence. For a documentation-only candidate SHA, manually dispatch
-**CI** on `main` to obtain full same-commit CPU/typing verification. The publisher
-accepts a successful full push or manual CI run from the same repository on
-`main`, and still requires both original CPU endpoint jobs and blocking Pyright
-to be individually successful. A newer light green run cannot hide another
-eligible full run at the same SHA. See
-[Daily CI triggers and required checks](development.md#daily-ci-triggers-and-required-checks).
-
-The target intermediate-ABI contracts (3.13/3.14) select these existing pytest functions (all
-parameters are retained):
-
-- `tests/stride/jax/ad/test_copy.py::test_broadcast_map_transpose_accumulates_and_supports_nested_ad`
-- `tests/stride/jax/ad/test_update.py::test_update_jvp_vjp_and_linear_transpose`
-- `tests/stride/jax/ad/test_reduction.py::test_mixed_reduction_forward_coefficient_ad_batch_and_nested_transpose`
-- `tests/stride/jax/ad/test_dot.py::test_vmap_symbolic_zero_and_native_lowering`
-- `tests/stride/jax/ad/test_accumulation.py::test_compact_vmap_and_float32_derivatives_use_native`
-
-These cover signed/broadcast copy and nested transpose, float32/complex64 update,
-half/bfloat16/float32/float64/complex reduction, real/mixed-complex dot and native
-float32 accumulation, including JIT, batching and forward/reverse AD. They are
-compatibility probes, not substitutes for endpoint numerical coverage.
-Changes to these gates apply only to future source commits; existing fixed-SHA
-runs must be assessed using their own workflows and verification scripts.
-
-The custom archive check only covers Tensor0-specific contents: native build
-inputs, Python/type files, declared license files and excluded private/build
-paths. It reads version and license patterns from `pyproject.toml` and checks the fixed
-release ABI/platform tags against wheel metadata. Maturin generates metadata and wheel
-tags, auditwheel checks binary compatibility, and isolated installation plus
-`uv pip check` verifies dependency consistency. License-file presence is not a
-legal compliance review; metadata still needs maintainer review before release.
-
-Use maturin **1.15.0** for validation (source minimum **>=1.15.0,<2**),
-PyO3/Rust `numpy` **0.29**, and freshly rebuilt binaries against the 0.11.2
-headers. In a clean candidate checkout with the existing build tools available:
+For a local rehearsal, use the [source build prerequisites](installation.md#source-build-prerequisites)
+and an empty output directory:
 
 ```bash
 CARGO_BUILD_JOBS=1 maturin build --release --out dist
 maturin sdist --out dist
 ```
 
-Use an empty candidate output directory, not a mixture of old artifacts. Memory
-limits still apply; see [Installation](installation.md). These commands produce
-local artifacts, not uploads. Platform/interpreter tags describe the build;
-they do not themselves establish portability or manylinux compliance.
+Tags alone do not prove portability. Check the binaries and the installed
+dependencies; an archive check is not a license review.
 
 - [ ] Inspect wheel and sdist contents: Python package, compiled extension in
   the wheel, native C++ sources/headers and required build inputs in the sdist,
@@ -292,56 +216,17 @@ python3.12 -m venv /tmp/tensor0-candidate
   do not replace wheel tests. A CPU pass does not establish CUDA support; do not
   generalize beyond the documented [CUDA matrix](cuda.md).
 
-The separate `cuda-build.yml` workflow checks the companion alone on relevant
-pushes to `main` and tests a core/addon pair on path-filtered PRs. Neither
-route produces a release candidate. For a final candidate, manually run
-it on `main` with the successful CPU `candidate_run_id` from `artifacts.yml` at
-exactly the same commit. The workflow verifies the producer's repository,
-workflow ID/path, manual event, main branch, completed success and source SHA,
-then downloads `tensor0-dist-<sha>` and validates its exact nine-file distribution
-set plus `SHA256SUMS` against the current source version. **No core rebuild**
-occurs in this mode; `artifacts.yml` remains the sole final CPU producer.
+For the companion, dispatch [CUDA build](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/cuda-build.yml)
+on `main` with the successful CPU run's `candidate_run_id` at the **same commit**.
+Neither PR nor push artifacts qualify. Check the independent addon sdist build,
+actual manylinux repair without exclusions, ELF dependencies and absence of
+bundled NVIDIA libraries. Retain `tensor0-cuda-build-<sha>`, including
+`build-info.json` and checksums. Reject any rebuild of the core.
 
-The addon is built once from its independent sdist on the pinned manylinux_2_28
-baseline with verified CUDA components. Its raw `py3-none-linux_x86_64` wheel
-must undergo genuine `auditwheel repair --plat manylinux_2_28_x86_64 --only-plat`
-without exclusions. Only the repaired addon is a candidate; no NVIDIA libraries
-may be bundled. The fixed local forwarder eliminates CUDA `DT_NEEDED`, not by
-binary patching or blind retagging. Configured repair is not actual compliance
-evidence. The resulting `tensor0-cuda-build-<sha>` contains eight unchanged core
-wheels, core sdist, addon wheel, addon sdist, `build-info.json` and `SHA256SUMS`.
-The manifest covers all eleven distributions. Provenance binds the CPU producer
-run ID/URL, commit, exact **Linux** CPython 3.12 pair hashes and both sdist hashes.
-
-Require successful CPython 3.12–3.15 installed checks with each **Linux** CPU wheel and the
-**same** addon: CPU smoke before adding the addon with `--no-deps`, actionable
-missing-runtime failure, then runtime-only registration/statistics and unchanged
-core native hash. No GPU kernels execute and no packages publish in this route.
-Artifacts uploaded by the build job are not accepted until all ABI jobs succeed.
-Retain those run results and exact-pair GPU evidence separately. Duplicate core
-files in the CUDA artifact are acceptance conveniences, not a second publishing
-input; publish the original verified CPU bytes only once.
-
-The published 0.4.2 distributions use precise pairing pins; Cargo also uses
-version `0.4.2`. Historical 0.2.0 uses its own exact pairing pins. Historical CPU
-0.1.0 and its immutable artifacts remain untouched.
-The extra selects the addon and GPU JAX automatically. For future candidates,
-version selection alone is not publication approval, and earlier combined-wheel
-CPU/A100 acceptance does not validate a new pair.
-Require independent out-of-tree sdist builds, actual run evidence, then
-[exact-pair acceptance](cuda.md#manual-installed-wheel-acceptance): install the
-core for the local CPU baseline first, add only addon/dependencies to the SAME environment,
-and verify unchanged core bytes before GPU tests. Both installed direct URLs,
-wheel hashes and clean source provenance are mandatory. No GPU runner or remote
-driver modification is required by this implementation phase.
-
-The `publish.yml` path stages **both distributions** from these exact
-candidates, without rebuild or repair. `release_candidate=true` identifies a
-manual candidate only: publication also requires completed successful runs and
-all four ABI jobs, plus separate production CPU/GPU acceptance. Implementing
-this path does not authorize a commit, push, dispatch or publication. For each
-future release, fresh final-version artifacts and all acceptance evidence are
-required. Earlier development-version artifacts do not validate a final release pair.
+The ABI checks do not execute GPU kernels. For [exact-pair acceptance](cuda.md#manual-installed-wheel-acceptance),
+install the Linux 3.12 core first. Add the companion and dependencies to the
+**same environment** and verify the installed files against both wheels.
+A version match or an earlier build's results cannot establish this.
 
 ## CUDA distribution licensing
 
@@ -423,34 +308,14 @@ gpu/suite-2.log
 gpu/suite-2.xml
 ```
 
-Do not add an outer archive directory, alternate reports, links or unrelated
-files. Preserve original reports and logs unchanged. The CPU runner reports an
-empty `suites` list and writes one `cpu-smoke.log`. Do not add the Linux producer's
-JUnit to this manual archive; the verifier downloads it separately.
-The production clean-source check is performed in preflight: the report records
-`checkout.commit`/`checkout.root`, and consumes `checkout_status` rather than
-emitting a `source.is_clean` field. The publisher follows this actual schema.
-
-Review all logs/JUnit, source provenance, driver/device scope and skips before
-recording the uploaded asset's numeric ID and the archive's lowercase SHA-256.
-The verifier fetches the asset through authenticated GitHub API, checks membership
-in the selected tag's release and verifies the pinned archive bytes. It reads
-members without extracting or executing them. Reports must have production
-`accepted=true`, correct CPU/CUDA modes, exact source/build-info, installed
-versions/origins and direct URL wheel hashes. Both core binary hashes must match
-the unique native `.so` bytes inside the verified **Linux** CPython 3.12 wheel, not merely
-each other. The addon binary hash must likewise match `tensor0_cuda12/_stride_cuda.so`
-in the verified addon wheel. Production preflight checks both installed payloads
-against their wheel bytes, and records `cuda_binary_sha256` for the addon. CPU
-and GPU reports must retain the same environment prefix, interpreter and native
-core origin; installing the addon must not substitute a second virtual environment.
-The GPU suites must be exactly the three production paths, each once, with zero
-exit status, unique JUnit case IDs and no failures/errors. Both the acceptance
-runner and the release verifier enforce the reviewed 0.4.1 minimum pass counts
-in `MIN_PASSES`, by primitive module and by boundary or TensorMap test function.
-Additional cases are allowed. Review coverage before lowering a minimum or
-renaming a required group. Only the two production CPU-only skip reasons are
-allowed; skips do not count toward coverage. XML and report statistics must agree.
+Keep the original reports and logs unchanged, with no outer directory, links
+or extra files. The verifier downloads the Linux producer's JUnit separately.
+Review all logs, XML, source provenance, driver/device scope and skips before
+recording the asset ID and lowercase SHA-256. Consult the candidate's
+[release verifier](https://github.com/yitan1/Tensor0/blob/main/.github/scripts/verify_release.py)
+and [acceptance runner](https://github.com/yitan1/Tensor0/blob/main/.github/scripts/cuda_acceptance.py)
+for the exact report schema and per-group minimums. Review coverage before
+lowering a minimum or renaming a required group. Skips are not passes.
 
 These manually supplied reports are **not cryptographic execution attestation**.
 An accepted flag and a pinned hash cannot prove that a human did not fabricate a
@@ -480,18 +345,11 @@ runner or remote driver modification is added.
   occurs before the ABI matrix finishes. Skipped/missing/failed jobs are rejected.
 - [ ] Review production acceptance and upload its archive to the selected release;
   record the asset ID and SHA-256. Confirm rights/metadata and destination.
-- [ ] Dispatch `publish.yml` on `main` with `candidate_run_id`,
-  `cuda_candidate_run_id`, `release_tag`, `acceptance_asset_id` and
-  `acceptance_sha256` only after explicit approval and external publisher setup.
-
-The verify job downloads the two identified artifacts, validates basename-only
-unique manifests, rejects extra distributions, and compares all nine duplicate
-core files byte-for-byte. It checks wheel/sdist names and metadata versions,
-wheel tags, addon core pin and external runtime bound, rejects direct URL
-metadata dependencies, and binds build-info to both producer runs and hashes.
-It stages **exactly eleven files**: eight original CPU ABI/platform wheels, original CPU
-sdist, the repaired `py3-none-manylinux_2_28_x86_64` addon wheel and addon sdist.
-No raw Linux addon is accepted. No build or repair occurs in publishing.
+- [ ] Dispatch [publication](https://github.com/yitan1/Tensor0/blob/main/.github/workflows/publish.yml)
+  on `main` only after explicit approval and external publisher setup. Use
+  the reviewed identifiers and digest in the [example below](#maintainer-command-examples).
+  Publish the original nine core distributions once, plus the repaired addon
+  wheel and addon sdist. Do not rebuild or repair at publication time.
 
 The immutable `verified-pypi-dist-<sha>` artifact is the only input to the
 publish job in the `pypi` environment, which has **no checkout or build**, only artifact
@@ -500,13 +358,9 @@ are saved separately as `verified-release-evidence-<sha>` (14-day CI retention);
 they are never sent to PyPI. Distribution staging has 7-day CI retention. Keep
 the pinned release asset and durable acceptance records beyond CI expiry.
 
-After a successful upload, a separate read-only job compares both PyPI file
-lists and SHA-256 values against `verification.json`. It retries missing files
-and transient index errors, checks both Linux CPython 3.12 wheel downloads,
-runs the CPU smoke test in a fresh environment and resolves the CUDA extra
-without installing it. This is not a GPU test. If this job fails, the files
-may already be public. Inspect PyPI and rerun **only the failed check**, not
-the publication job.
+If the read-only post-upload verification fails, files may already be public.
+Check both projects against `verification.json` on PyPI and rerun **only the
+failed check**, not publication. The download smoke test is not a GPU test.
 
 ### Partial upload and retries
 

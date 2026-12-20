@@ -382,6 +382,35 @@ def test_tensor0_adapter_executes_protocol_smoke(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("field,value", [
+    ("schema_version", True), ("schema_version", 1.0),
+    ("round", False), ("round", 0.0),
+    ("status", []), ("status", {}), ("status", "error"),
+    ("samples_ms", [True]), ("samples_ms", [10**400]), ("samples_ms", [float("inf")]),
+    ("real", False), ("imag", True), ("imag", False),
+    pytest.param("real", -(10**400), id="real-too-large"),
+    ("imag", float("inf")),
+])
+def test_backend_response_rejects_invalid_json_values(field, value):
+    workload = next(iter(load_workloads().values()))
+    request = build_request(run_id="check", round_index=0, warmup=0, repeat=1,
+                            workloads=[workload])
+    output = {"real": -2, "imag": 0.0}
+    result = {"workload_id": workload["id"], "workload_hash": workload["workload_hash"],
+              "status": "ok", "samples_ms": [1], "output": output}
+    response = {"schema_version": 1, "message_type": "benchmark_response",
+                "run_id": "check", "round": 0, "results": [result],
+                "backend": {"name": "tensor0", "version": "test", "runtime": "cpu"}}
+    assert validate_backend_response(
+        response, expected_backend="tensor0", request=request,
+    ) is response
+
+    target = next(obj for obj in (response, result, output) if field in obj)
+    target[field] = value
+    with pytest.raises(ProtocolError):
+        validate_backend_response(response, expected_backend="tensor0", request=request)
+
+
 def test_tensor0_adapter_reuses_last_timed_result_for_validation(monkeypatch):
     calls: list[int] = []
 
@@ -720,6 +749,10 @@ def test_sampling_plan_protocol_and_backend_counts(monkeypatch):
     invalid['results'][0]['samples_ms'].append(1.)
     with pytest.raises(ProtocolError, match='finite positive samples'):
         validate_backend_response(invalid, expected_backend='tensor0', request=request)
+    # Reporting a length mismatch must not stringify an unbounded repeat count.
+    request['measurement']['repeat_by_workload'][workloads[0]['id']] = 10**5000
+    with pytest.raises(ProtocolError, match='finite positive samples'):
+        validate_backend_response(response, expected_backend='tensor0', request=request)
     default = build_request(run_id='default', round_index=0, warmup=2,
                             repeat=7, workloads=workloads)
     assert default['measurement'] == {'kind': 'steady_state', 'warmup': 2, 'repeat': 7}
